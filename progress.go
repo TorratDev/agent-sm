@@ -11,6 +11,7 @@ import (
 // progress is the live state of one agent session, written to <scratch>/status.json (at most
 // once a second) so a long step can be watched without reading logs.
 type progress struct {
+	r        *Run
 	c        *Ctx
 	state    State
 	unit     string
@@ -80,13 +81,31 @@ func (p *progress) flush(force bool) {
 		return
 	}
 	p.last = time.Now()
+	c := p.c
+	var prof Profile
+	var stateName string
+	if p.r != nil {
+		if c == nil {
+			c = p.r.Ctx
+		}
+		prof = p.r.Profile
+		stateName = p.r.Step(p.state).Name
+	} else {
+		stateName = p.state.String()
+	}
+	var snap BudgetSnapshot
+	if p.r != nil && p.r.Budget != nil {
+		snap = p.r.Budget.Snapshot()
+	} else if c != nil {
+		snap.Spent = c.Cost
+	}
 	b, _ := json.MarshalIndent(map[string]any{
-		"issue": p.c.Issue, "state": p.state.String(), "unit": p.unit,
-		"unit_index": p.c.UnitIdx + 1, "units": len(p.c.Units),
+		"issue": c.Issue, "state": stateName, "unit": p.unit,
+		"unit_index": c.UnitIdx + 1, "units": len(c.Units),
 		"elapsed_s": int(time.Since(p.start).Seconds()), "tool_calls": p.calls,
 		"last_tool": p.lastTool, "last_command": p.lastCmd, "feed": p.feed,
-		"provider": settings.Provider, "usage_unit": settings.unit(), "usage_before_this_step": p.c.Cost,
+		"provider": prof.Provider, "usage_unit": prof.unit(), "usage_before_this_step": snap.Spent,
 		"tool_telemetry_available": true, "updated": p.last.Format(time.RFC3339),
 	}, "", "  ")
-	os.WriteFile(filepath.Join(p.c.Scratch, "status.json"), b, 0o644)
+	os.WriteFile(filepath.Join(c.Scratch, "status.json"), b, 0o644)
 }

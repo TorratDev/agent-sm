@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,7 +106,7 @@ func canonicalRepo(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := sh(absolute, "git", "rev-parse", "--show-toplevel")
+	out, err := shWithProfile(Profile{}, context.Background(), absolute, "git", "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("not a Git working tree: %w: %s", err, tail(out, 300))
 	}
@@ -127,14 +129,14 @@ type folderListing struct {
 // configuredRoots returns the directories the folder browser and repository picker may
 // reach. SM_ALLOWED_ROOTS narrows them explicitly; otherwise the user's home directory is the
 // default. Configured add_dirs and extra roots (for example the serve repo) are included.
-func configuredRoots(extra ...string) []string {
+func configuredRoots(p Profile, extra ...string) []string {
 	var raw []string
 	if v := os.Getenv("SM_ALLOWED_ROOTS"); v != "" {
 		raw = append(raw, filepath.SplitList(v)...)
 	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 		raw = append(raw, home)
 	}
-	raw = append(raw, settings.AddDirs...)
+	raw = append(raw, p.AddDirs...)
 	raw = append(raw, extra...)
 	return normalizeRoots(raw)
 }
@@ -213,7 +215,7 @@ func allowedRepo(path string, roots []string) (string, error) {
 func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Request) bool, roots ...string) {
 	allowed := normalizeRoots(roots)
 	if len(allowed) == 0 {
-		allowed = configuredRoots()
+		allowed = configuredRoots(Profile{})
 	}
 	mux.HandleFunc("/api/folders", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
@@ -449,9 +451,6 @@ func serveHandler(mux http.Handler, addr string, tlsEnabled bool, authorized fun
 	})
 }
 
-// eventsPath is where logEvent also appends (set in main; SM_EVENTS overrides).
-var eventsPath string
-
 func json_unmarshal(b []byte, v any) bool { return json.Unmarshal(b, v) == nil }
 
 func scratchRoot() string {
@@ -487,69 +486,182 @@ func readLines(path string, keep int) []json.RawMessage {
 	return out
 }
 
-// latestRun is the newest run directory under root (by the mtime of its status.json or events.jsonl).
-func latestRun(root string) (dir, issue string) {
-	var best int64
-	filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || (entry.Name() != "status.json" && entry.Name() != "events.jsonl") {
-			return nil
+func resolveDirRunID(root, dir string) (RunID, bool) {
+	if rec, err := LoadRunRecord(dir); err == nil {
+		if id, perr := ParseRunID(rec.RunID); perr == nil {
+			return id, true
 		}
-		if fi, err := entry.Info(); err == nil && fi.ModTime().UnixNano() > best {
-			best, dir, issue = fi.ModTime().UnixNano(), filepath.Dir(path), filepath.Base(filepath.Dir(path))
-		}
-		return nil
-	})
-	if strings.HasPrefix(issue, "attempt-") {
-		issue = filepath.Base(filepath.Dir(dir))
 	}
-	return dir, issue
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return RunID{}, false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	attempt := 0
+	last := parts[len(parts)-1]
+	if strings.HasPrefix(last, "attempt-") {
+		a, err := strconv.Atoi(strings.TrimPrefix(last, "attempt-"))
+		if err != nil || a <= 0 || len(parts) < 2 {
+			return RunID{}, false
+		}
+		attempt = a
+		parts = parts[:len(parts)-1]
+	}
+	issueStr := parts[len(parts)-1]
+	issue, err := strconv.Atoi(issueStr)
+	if err != nil || issue <= 0 {
+		return RunID{}, false
+	}
+	repo := "legacy-cli"
+	if len(parts) == 3 && parts[0] == "repos" {
+		repo = "legacy-repo-" + parts[1]
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "ctx.json")); err == nil {
+		var c struct {
+			Repo string `json:"Repo"`
+		}
+		if json.Unmarshal(b, &c) == nil && strings.TrimSpace(c.Repo) != "" {
+			repo = canonicalMainRepo(c.Repo)
+		}
+	}
+	id := RunID{Repo: repo, Issue: issue, Attempt: attempt}
+	if id.Validate() != nil {
+		return RunID{}, false
+	}
+	return id, true
 }
 
-// runDirs maps each issue to its newest run directory: root/<n> (CLI runs) or
-// root/repos/<hash>/<n> (runs started from the page), each with optional attempt-<k> retries.
-// shortcut: the same issue number in two repositories shows only the newer run; key by repo if the board goes multi-repo.
-func runDirs(root string) map[string]string {
-	dirs, newest := map[string]string{}, map[string]int64{}
+func runDirMtime(dir string) int64 {
+	var best int64
+	for _, name := range []string{"status.json", "events.jsonl", runRecordFile} {
+		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && fi.ModTime().UnixNano() > best {
+			best = fi.ModTime().UnixNano()
+		}
+	}
+	return best
+}
+
+// latestRun is the newest run directory under root (by the mtime of its status.json, events.jsonl, or run.json).
+func latestRun(root string) (RunID, string) {
+	var best int64
+	var bestID RunID
+	var bestDir string
+	for id, dir := range runDirs(root) {
+		if mt := runDirMtime(dir); mt > best {
+			best, bestID, bestDir = mt, id, dir
+		}
+	}
+	return bestID, bestDir
+}
+
+// runDirs maps each RunID to its newest run directory under root.
+func runDirs(root string) map[RunID]string {
+	dirs, newest := map[RunID]string{}, map[RunID]int64{}
 	for _, pat := range []string{"*", "*/attempt-*", "repos/*/*", "repos/*/*/attempt-*"} {
-		files, _ := filepath.Glob(filepath.Join(root, pat, "events.jsonl"))
-		for _, f := range files {
-			dir := filepath.Dir(f)
-			issue := filepath.Base(dir)
-			if strings.HasPrefix(issue, "attempt-") {
-				issue = filepath.Base(filepath.Dir(dir))
+		for _, marker := range []string{"events.jsonl", runRecordFile} {
+			files, _ := filepath.Glob(filepath.Join(root, pat, marker))
+			for _, f := range files {
+				dir := filepath.Dir(f)
+				id, ok := resolveDirRunID(root, dir)
+				if !ok {
+					continue
+				}
+				mt := runDirMtime(dir)
+				if mt == 0 {
+					if fi, err := os.Stat(f); err == nil {
+						mt = fi.ModTime().UnixNano()
+					}
+				}
+				if mt >= newest[id] {
+					dirs[id], newest[id] = dir, mt
+				}
 			}
-			fi, err := os.Stat(f)
-			if _, bad := strconv.Atoi(issue); bad != nil || err != nil || fi.ModTime().UnixNano() <= newest[issue] {
-				continue
-			}
-			dirs[issue], newest[issue] = dir, fi.ModTime().UnixNano()
 		}
 	}
 	return dirs
 }
 
-// dismissRun moves every run folder of issue n (CLI and page runs, all attempts) to
-// root/archive/<time>/, where runDirs does not look, so the board forgets it. Nothing is deleted.
-func dismissRun(root string, n int) error {
-	issue, dest := strconv.Itoa(n), filepath.Join(root, "archive", time.Now().Format("20060102-150405.000"))
-	dirs, _ := filepath.Glob(filepath.Join(root, "repos", "*", issue))
-	if fi, err := os.Stat(filepath.Join(root, issue)); err == nil && fi.IsDir() {
-		dirs = append(dirs, filepath.Join(root, issue))
+// dismissRun moves only the exact RunID's directory to root/archive/<time>/, where runDirs does not look.
+func dismissRun(root string, id RunID) error {
+	if err := id.Validate(); err != nil {
+		return err
 	}
-	if len(dirs) == 0 {
+	dir, ok := runDirs(root)[id]
+	if !ok || dir == "" {
 		return fs.ErrNotExist
 	}
-	for _, d := range dirs {
-		rel, _ := filepath.Rel(root, d)
-		to := filepath.Join(dest, rel)
-		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-			return err
-		}
-		if err := os.Rename(d, to); err != nil {
-			return err
-		}
+	dest := filepath.Join(root, "archive", time.Now().Format("20060102-150405.000"))
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return err
 	}
-	return nil
+	to := filepath.Join(dest, rel)
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(dir, to)
+}
+
+// RunQuery identifies a run by opaque run_id, (repo, issue, attempt), or unambiguous issue.
+type RunQuery struct {
+	RunID   string
+	Repo    string
+	Issue   int
+	Attempt *int
+}
+
+var errAmbiguousRun = errors.New("ambiguous run lookup")
+
+func lookupRun(root string, q RunQuery) (RunID, string, error) {
+	dirs := runDirs(root)
+	if q.RunID != "" {
+		id, err := ParseRunID(q.RunID)
+		if err != nil {
+			return RunID{}, "", err
+		}
+		dir, ok := dirs[id]
+		if !ok {
+			return RunID{}, "", fs.ErrNotExist
+		}
+		return id, dir, nil
+	}
+	if q.Issue <= 0 {
+		return RunID{}, "", fmt.Errorf("run_id or positive issue is required")
+	}
+	canonRepo := ""
+	if q.Repo != "" {
+		canonRepo = canonicalMainRepo(q.Repo)
+	}
+	var matches []RunID
+	for id := range dirs {
+		if id.Issue != q.Issue {
+			continue
+		}
+		if canonRepo != "" && id.Repo != canonRepo {
+			continue
+		}
+		if q.Attempt != nil && id.Attempt != *q.Attempt {
+			continue
+		}
+		matches = append(matches, id)
+	}
+	if len(matches) == 0 {
+		return RunID{}, "", fs.ErrNotExist
+	}
+	if len(matches) > 1 {
+		sort.Slice(matches, func(i, j int) bool {
+			if matches[i].Repo != matches[j].Repo {
+				return matches[i].Repo < matches[j].Repo
+			}
+			return matches[i].Attempt < matches[j].Attempt
+		})
+		var ids []string
+		for _, m := range matches {
+			ids = append(ids, m.String())
+		}
+		return RunID{}, "", fmt.Errorf("%w: issue #%d matches %d runs (%s); specify run_id", errAmbiguousRun, q.Issue, len(matches), strings.Join(ids, ", "))
+	}
+	return matches[0], dirs[matches[0]], nil
 }
 
 // stallAfter: a run with no exit and no file written for this long is shown as stalled
@@ -563,20 +675,28 @@ type runStep struct {
 
 // runSummary is one card on the board, read from a run's scratch directory.
 type runSummary struct {
-	Issue     string     `json:"issue"`
-	Title     string     `json:"title"`
-	Steps     []runStep  `json:"steps"`
-	Exit      string     `json:"exit,omitempty"`
-	Live      string     `json:"live,omitempty"` // the state running now, from next() on the last step
-	Stalled   bool       `json:"stalled,omitempty"`
-	LastTool  string     `json:"last_tool,omitempty"`
-	Cost      float64    `json:"cost_usd"`
-	Started   string     `json:"started,omitempty"`
-	Ended     string     `json:"ended,omitempty"`
-	PR        string     `json:"pr,omitempty"`
-	Feedback  string     `json:"feedback,omitempty"`  // first line of the last check/review failure
-	Verdict   string     `json:"verdict,omitempty"`   // first line of the reviewer's reasons
-	Diagnosis *Diagnosis `json:"diagnosis,omitempty"` // the auditor's finding on a failed run
+	RunID         string     `json:"run_id,omitempty"`
+	Repo          string     `json:"repo,omitempty"`
+	Issue         string     `json:"issue"`
+	Attempt       int        `json:"attempt"`
+	Title         string     `json:"title"`
+	Steps         []runStep  `json:"steps"`
+	Exit          string     `json:"exit,omitempty"`
+	Live          string     `json:"live,omitempty"` // the state running now, from next() on the last step
+	Stalled       bool       `json:"stalled,omitempty"`
+	LastTool      string     `json:"last_tool,omitempty"`
+	Cost          float64    `json:"cost_usd"`
+	Started       string     `json:"started,omitempty"`
+	Ended         string     `json:"ended,omitempty"`
+	PR            string     `json:"pr,omitempty"`
+	PRHead        string     `json:"pr_head,omitempty"`
+	CandidateTree string     `json:"candidate_tree,omitempty"`
+	ReviewedTree  string     `json:"reviewed_tree,omitempty"`
+	DiffHash      string     `json:"diff_hash,omitempty"`
+	Rounds        int        `json:"rounds,omitempty"`
+	Feedback      string     `json:"feedback,omitempty"`  // first line of the last check/review failure
+	Verdict       string     `json:"verdict,omitempty"`   // first line of the reviewer's reasons
+	Diagnosis     *Diagnosis `json:"diagnosis,omitempty"` // the auditor's finding on a failed run
 }
 
 // firstLine keeps the first line of s, plus the next one when the first is only a heading
@@ -593,16 +713,45 @@ func firstLine(s string) string {
 // readRun summarizes the run in dir. ok is false when the directory holds no run.
 func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 	evPath := filepath.Join(dir, "events.jsonl")
-	fi, err := os.Stat(evPath)
-	if err != nil {
+	fi, evErr := os.Stat(evPath)
+	rec, recErr := LoadRunRecord(dir)
+	if evErr != nil && recErr != nil {
 		return rs, false
 	}
-	updated := fi.ModTime()
-	rs = runSummary{Issue: filepath.Base(dir), Steps: []runStep{}}
+	var updated time.Time
+	if evErr == nil {
+		updated = fi.ModTime()
+	} else if rfi, err := os.Stat(filepath.Join(dir, runRecordFile)); err == nil {
+		updated = rfi.ModTime()
+	}
+	issue := filepath.Base(dir)
+	if strings.HasPrefix(issue, "attempt-") {
+		issue = filepath.Base(filepath.Dir(dir))
+	}
+	rs = runSummary{Issue: issue, Steps: []runStep{}}
+	if recErr == nil && rec != nil {
+		rs.RunID = rec.RunID
+		rs.Repo = rec.Repo
+		rs.Issue = strconv.Itoa(rec.Issue)
+		rs.Attempt = rec.Attempt
+		rs.CandidateTree = rec.CandidateTree
+		rs.ReviewedTree = rec.ReviewedTree
+		rs.DiffHash = rec.DiffHash
+		rs.PRHead = rec.PRHead
+		rs.Rounds = rec.Rounds
+		if rec.PR != "" {
+			rs.PR = rec.PR
+		}
+	}
 	for _, l := range readLines(evPath, 5000) {
 		var e struct {
 			State, Out, Exit, Event, URL, T string
+			RunID                           string  `json:"run_id"`
+			Repo                            string  `json:"repo"`
+			Commit                          string  `json:"commit"`
+			PRHead                          string  `json:"pr_head"`
 			Cost                            float64 `json:"cost_usd"`
+			Usage                           float64 `json:"usage"`
 		}
 		if json.Unmarshal(l, &e) != nil {
 			continue
@@ -610,21 +759,46 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 		if e.T != "" && rs.Started == "" {
 			rs.Started = e.T
 		}
+		if e.RunID != "" && rs.RunID == "" {
+			rs.RunID = e.RunID
+		}
+		if e.Repo != "" && rs.Repo == "" {
+			rs.Repo = e.Repo
+		}
+		cost := e.Cost
+		if cost == 0 && e.Usage > 0 {
+			cost = e.Usage
+		}
 		switch {
 		case e.Event == "resume":
 			rs.Exit, rs.Ended = "", "" // a resumed run continues after its earlier exit
 		case e.State != "" && e.Out != "":
 			rs.Steps = append(rs.Steps, runStep{e.State, e.Out})
-			rs.Cost = e.Cost
+			rs.Cost = cost
 		case e.Exit != "":
-			rs.Exit, rs.Ended, rs.Cost = e.Exit, e.T, e.Cost
+			rs.Exit, rs.Ended, rs.Cost = e.Exit, e.T, cost
 		case e.Event == "pr-opened":
 			rs.PR = e.URL
+			if e.Commit != "" && rs.PRHead == "" {
+				rs.PRHead = e.Commit
+			}
+		case e.Event == "pushed" || e.Event == "commit" || e.Event == "merged":
+			if e.PRHead != "" {
+				rs.PRHead = e.PRHead
+			} else if e.Commit != "" {
+				rs.PRHead = e.Commit
+			}
 		}
 	}
-	var c struct{ Title, Feedback, Verdict string }
+	var c struct {
+		Title, Feedback, Verdict string
+		Rounds                   int
+	}
 	if b, err := os.ReadFile(filepath.Join(dir, "ctx.json")); err == nil && json.Unmarshal(b, &c) == nil {
 		rs.Title, rs.Feedback, rs.Verdict = c.Title, firstLine(c.Feedback), firstLine(c.Verdict)
+		if rs.Rounds == 0 && c.Rounds > 0 {
+			rs.Rounds = c.Rounds
+		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "diagnosis.json")); err == nil {
 		var d Diagnosis
@@ -693,7 +867,10 @@ func liveState(steps []runStep) (live string) {
 // With no issue it follows the newest run under SM_SCRATCH_ROOT (default ~/.local/state/agent-sm).
 // The page can list issues and start runs from any selected local Git repository (localhost,
 // token-protected, up to `concurrency` runs at once, each in its own worktree).
-func serve(issue, addr, repo string) error {
+func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue, addr, repo string) error {
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
 	root := scratchRoot()
 	sweepSandboxTmp()
 	tlsCert, tlsKey := os.Getenv("SM_SERVE_TLS_CERT"), os.Getenv("SM_SERVE_TLS_KEY")
@@ -724,7 +901,7 @@ func serve(issue, addr, repo string) error {
 	if repo != "" {
 		defaultRepo, _ = filepath.Abs(repo)
 	}
-	allowedRoots := configuredRoots(defaultRepo)
+	allowedRoots := configuredRoots(baseProfile, defaultRepo)
 	if defaultRepo != "" {
 		if canonical, err := canonicalRepo(defaultRepo); err == nil {
 			allowedRoots = normalizeRoots(append(allowedRoots, canonical))
@@ -737,7 +914,7 @@ func serve(issue, addr, repo string) error {
 	}
 	runners := map[string]*Runner{}
 	var runnersMu sync.Mutex
-	slots := newSlots(settings.Concurrency) // jobs running at once, across all repositories
+	slots := newSlots(baseProfile.Concurrency) // jobs running at once, across all repositories
 	runnerFor := func(path string) (*Runner, error) {
 		if path == "" {
 			path = defaultRepo
@@ -749,7 +926,7 @@ func serve(issue, addr, repo string) error {
 		if err != nil {
 			return nil, err
 		}
-		if settings.Management.Mode == "service" && canonical != defaultRepo {
+		if baseProfile.Management.Mode == "service" && canonical != defaultRepo {
 			return nil, fmt.Errorf("repository selection is unavailable with service management; use the configured repository")
 		}
 		runnersMu.Lock()
@@ -757,48 +934,106 @@ func serve(issue, addr, repo string) error {
 		if r := runners[canonical]; r != nil {
 			return r, nil
 		}
-		r := &Runner{repo: canonical, self: self, stats: statsPath, slots: slots}
+		r := &Runner{repo: canonical, self: self, stats: statsPath, profile: baseProfile, sandbox: sb, root: rootCtx, slots: slots}
 		runners[canonical] = r
 		return r, nil
 	}
 
+	parseRunQuery := func(r *http.Request) RunQuery {
+		q := RunQuery{
+			RunID: r.URL.Query().Get("run_id"),
+			Repo:  r.URL.Query().Get("repo"),
+		}
+		if n, err := strconv.Atoi(r.URL.Query().Get("issue")); err == nil && n > 0 {
+			q.Issue = n
+		}
+		if aStr := r.URL.Query().Get("attempt"); aStr != "" {
+			if a, err := strconv.Atoi(aStr); err == nil && a >= 0 {
+				q.Attempt = &a
+			}
+		}
+		return q
+	}
+	resolveHTTP := func(w http.ResponseWriter, r *http.Request) (RunID, string, bool) {
+		id, dir, err := lookupRun(root, parseRunQuery(r))
+		if err != nil {
+			if errors.Is(err, errAmbiguousRun) {
+				http.Error(w, err.Error(), http.StatusConflict)
+			} else if errors.Is(err, fs.ErrNotExist) {
+				http.Error(w, "no such run", http.StatusNotFound)
+			} else {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
+			return RunID{}, "", false
+		}
+		return id, dir, true
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", indexHandler(defaultRepo, settings.Provider, sessionToken, tlsEnabled))
+	mux.HandleFunc("/", indexHandler(defaultRepo, baseProfile.Provider, sessionToken, tlsEnabled))
 	mux.HandleFunc("/api/graph", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(edges()) })
 	mux.HandleFunc("/api/runs", func(w http.ResponseWriter, r *http.Request) {
 		runs := []runSummary{}
-		for issue, d := range runDirs(root) {
+		for id, d := range runDirs(root) {
 			if rs, ok := readRun(d, time.Now()); ok {
-				rs.Issue = issue // d may be an attempt-<k> directory
+				if rs.RunID == "" {
+					rs.RunID = id.String()
+				}
+				if rs.Repo == "" {
+					rs.Repo = id.Repo
+				}
+				rs.Issue = strconv.Itoa(id.Issue)
+				rs.Attempt = id.Attempt
 				runs = append(runs, rs)
 			}
 		}
+		sort.Slice(runs, func(i, j int) bool {
+			if runs[i].Started != runs[j].Started {
+				return runs[i].Started > runs[j].Started
+			}
+			return runs[i].RunID < runs[j].RunID
+		})
 		json.NewEncoder(w).Encode(map[string]any{"runs": runs, "stations": stateNames(), "limits": map[string]int{"execute": maxExecute}})
 	})
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		scratch, iss := os.Getenv("SM_SCRATCH"), issue
 		events := os.Getenv("SM_EVENTS")
-		if n, err := strconv.Atoi(r.URL.Query().Get("issue")); err == nil && n > 0 { // a card picked on the board
-			iss = strconv.Itoa(n)
-			scratch, events = filepath.Join(root, iss), ""
-			if d := runDirs(root)[iss]; d != "" {
-				scratch = d
+		var runIDStr string
+		if r.URL.Query().Get("run_id") != "" || r.URL.Query().Get("issue") != "" {
+			id, dir, ok := resolveHTTP(w, r)
+			if !ok {
+				return
 			}
+			scratch, events = dir, ""
+			iss = strconv.Itoa(id.Issue)
+			runIDStr = id.String()
 		}
 		if scratch == "" && iss != "" {
-			scratch = filepath.Join(root, iss)
+			if n, err := strconv.Atoi(iss); err == nil && n > 0 {
+				if id, dir, err := lookupRun(root, RunQuery{Issue: n}); err == nil {
+					scratch = dir
+					runIDStr = id.String()
+				} else {
+					scratch = filepath.Join(root, iss)
+				}
+			}
 		}
 		if scratch == "" {
-			scratch, iss = latestRun(root)
+			var id RunID
+			id, scratch = latestRun(root)
+			if id.Issue > 0 {
+				iss = strconv.Itoa(id.Issue)
+				runIDStr = id.String()
+			}
 		}
-		if events == "" {
+		if events == "" && scratch != "" {
 			events = filepath.Join(scratch, "events.jsonl")
 		}
 		var status json.RawMessage
 		if b, err := os.ReadFile(filepath.Join(scratch, "status.json")); err == nil && json.Valid(b) {
 			status = b
 		}
-		json.NewEncoder(w).Encode(map[string]any{"issue": iss, "status": status, "events": readLines(events, 500)})
+		json.NewEncoder(w).Encode(map[string]any{"run_id": runIDStr, "issue": iss, "status": status, "events": readLines(events, 500)})
 	})
 
 	// Starting and stopping runs use a selected local repository and the page's token.
@@ -820,7 +1055,7 @@ func serve(issue, addr, repo string) error {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		profile, err := queuedProfile(runRequest{Repo: run.repo, Language: r.URL.Query().Get("language"), Provider: r.URL.Query().Get("provider")})
+		profile, err := queuedProfile(runRequest{Repo: run.repo, Language: r.URL.Query().Get("language"), Provider: r.URL.Query().Get("provider")}, baseProfile)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -838,7 +1073,7 @@ func serve(issue, addr, repo string) error {
 		cached := issuesCache[run.repo]
 		if r.URL.Query().Get("refresh") != "" || time.Since(cached.at) > 30*time.Second {
 			// The REST list, not `gh issue list`: it carries the sub-issue and blocked-by counts.
-			out, err := sh(run.repo, "gh", "api", "repos/{owner}/{repo}/issues?state=open&per_page=100", "--jq",
+			out, err := shWithProfile(baseProfile, r.Context(), run.repo, "gh", "api", "repos/{owner}/{repo}/issues?state=open&per_page=100", "--jq",
 				`[.[] | select(.pull_request | not) | {number, title, updatedAt: .updated_at, labels: [.labels[] | {name, color}], subs: (.sub_issues_summary.total // 0), subsDone: (.sub_issues_summary.completed // 0), blocked: (.issue_dependencies_summary.blocked_by // 0)}]`)
 			if err != nil {
 				http.Error(w, "listing issues failed: "+tail(out, 300), http.StatusBadGateway)
@@ -846,7 +1081,7 @@ func serve(issue, addr, repo string) error {
 			}
 			var issues []map[string]any
 			if json.Unmarshal([]byte(out), &issues) == nil {
-				prs := issuePRs(run.repo)
+				prs := issuePRs(r.Context(), baseProfile, run.repo)
 				for _, i := range issues {
 					if n, ok := i["number"].(float64); ok && prs[int(n)].URL != "" {
 						i["pr"] = prs[int(n)]
@@ -873,12 +1108,12 @@ func serve(issue, addr, repo string) error {
 		return true
 	}
 	folderRoutes(mux, authed, allowedRoots...)
-	ctx, cancel := context.WithCancel(runCtx)
+	ctx, cancel := context.WithCancel(rootCtx)
 	defer cancel()
 	var management *manager
-	if defaultRepo != "" && settings.Management.Mode == "service" {
+	if defaultRepo != "" && baseProfile.Management.Mode == "service" {
 		var err error
-		management, err = newManager(ctx, defaultRepo, settings)
+		management, err = newManager(ctx, defaultRepo, baseProfile)
 		if err != nil {
 			return err
 		}
@@ -903,7 +1138,7 @@ func serve(issue, addr, repo string) error {
 			return
 		}
 		req.Repo = run.repo
-		profile, err := queuedProfile(req)
+		profile, err := queuedProfile(req, baseProfile)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -917,7 +1152,7 @@ func serve(issue, addr, repo string) error {
 				return
 			}
 			// An issue with sub-issues is replaced by the sub-issues that can run now.
-			list, why := expand(run.repo, n)
+			list, why := expand(r.Context(), profile, run.repo, n)
 			notes = append(notes, why...)
 			for _, i := range list {
 				if !seen[i] {
@@ -939,17 +1174,15 @@ func serve(issue, addr, repo string) error {
 		if !authed(w, r) {
 			return
 		}
-		n, err := strconv.Atoi(r.URL.Query().Get("issue"))
-		d, ok := runDirs(root)[strconv.Itoa(n)]
-		if err != nil || n <= 0 || !ok {
-			http.Error(w, "no such run", http.StatusNotFound)
+		id, d, ok := resolveHTTP(w, r)
+		if !ok {
 			return
 		}
 		if rs, _ := readRun(d, time.Now()); rs.Exit == "" && !rs.Stalled {
 			http.Error(w, "run is still going; stop it first", http.StatusConflict)
 			return
 		}
-		if err := dismissRun(root, n); err != nil {
+		if err := dismissRun(root, id); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -960,10 +1193,8 @@ func serve(issue, addr, repo string) error {
 		if !authed(w, r) {
 			return
 		}
-		n, err := strconv.Atoi(r.URL.Query().Get("issue"))
-		d, ok := runDirs(root)[strconv.Itoa(n)]
-		if err != nil || n <= 0 || !ok {
-			http.Error(w, "no such run", http.StatusNotFound)
+		id, d, ok := resolveHTTP(w, r)
+		if !ok {
 			return
 		}
 		rs, _ := readRun(d, time.Now())
@@ -971,7 +1202,11 @@ func serve(issue, addr, repo string) error {
 			http.Error(w, "only a finished, failed run can be diagnosed", http.StatusConflict)
 			return
 		}
-		run, err := runnerFor(r.URL.Query().Get("repo"))
+		repoPath := r.URL.Query().Get("repo")
+		if repoPath == "" && id.Repo != "" {
+			repoPath = id.Repo
+		}
+		run, err := runnerFor(repoPath)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -980,17 +1215,20 @@ func serve(issue, addr, repo string) error {
 		if exit == "" {
 			exit = "stalled"
 		}
-		// the run's own agent, not the server's default: the page may have run it on another one
-		profile, err := queuedProfile(runRequest{Repo: run.repo, Provider: runProvider(d)})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		// Inherit saved run profile when present, otherwise rebuild from runProvider.
+		profile, perr := loadRunProfile(d)
+		if perr != nil {
+			profile, perr = queuedProfile(runRequest{Repo: run.repo, Provider: runProvider(d)}, baseProfile)
+		}
+		if perr != nil {
+			http.Error(w, perr.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := sandboxPreflight(); err != nil {
+		if err := sandboxPreflight(sb); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		diag, err := diagnoseRun(d, run.repo, exit, profile)
+		diag, err := diagnoseRun(rootCtx, d, run.repo, exit, profile)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -1002,22 +1240,24 @@ func serve(issue, addr, repo string) error {
 		if !authed(w, r) {
 			return
 		}
-		if settings.Management.Mode == "service" { // service mode creates tracker issues only through its journal
+		if baseProfile.Management.Mode == "service" { // service mode creates tracker issues only through its journal
 			http.Error(w, "service management files issues itself", http.StatusConflict)
 			return
 		}
-		n, err := strconv.Atoi(r.URL.Query().Get("issue"))
-		d, ok := runDirs(root)[strconv.Itoa(n)]
-		if err != nil || n <= 0 || !ok {
-			http.Error(w, "no such run", http.StatusNotFound)
+		id, d, ok := resolveHTTP(w, r)
+		if !ok {
 			return
 		}
-		run, err := runnerFor(r.URL.Query().Get("repo"))
+		repoPath := r.URL.Query().Get("repo")
+		if repoPath == "" && id.Repo != "" {
+			repoPath = id.Repo
+		}
+		run, err := runnerFor(repoPath)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		url, err := fileDiagnosis(d, run.repo, n)
+		url, err := fileDiagnosis(r.Context(), baseProfile, d, run.repo, id.Issue)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -1032,7 +1272,7 @@ func serve(issue, addr, repo string) error {
 				return
 			}
 			run.Stop()
-			profile, err := queuedProfile(runRequest{Repo: run.repo, Language: r.URL.Query().Get("language"), Provider: r.URL.Query().Get("provider")})
+			profile, err := queuedProfile(runRequest{Repo: run.repo, Language: r.URL.Query().Get("language"), Provider: r.URL.Query().Get("provider")}, baseProfile)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -1097,8 +1337,8 @@ func queueSnapshot(r *Runner, p Profile) map[string]any {
 	return snap
 }
 
-func queuedProfile(req runRequest) (Profile, error) {
-	p := settings
+func queuedProfile(req runRequest, base Profile) (Profile, error) {
+	p := base
 	if req.Language == "" && autoSettings {
 		req.Language = "auto" // the server's own profile was detected from its cwd, not from this repo
 	}

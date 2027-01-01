@@ -427,15 +427,24 @@ function diagram(c) {
   return `<svg viewBox="0 0 392 122" role="img" aria-label="${esc(c.status)}: stations ${esc(c.stations.filter(x => x.lit).map(x => x.name).join(", "))}">${s}</svg>`;
 }
 
+function runKey(r) { return r && r.run_id ? String(r.run_id) : String(r && r.issue || ""); }
+function runQuery(key, fallbackN) {
+  const r = RUNS.find(x => runKey(x) === String(key));
+  if (r && r.run_id) return "run_id=" + encodeURIComponent(r.run_id);
+  const n = (r && r.issue) || fallbackN || key;
+  return "issue=" + encodeURIComponent(n);
+}
+
 function card(c) {
-  const running = (QUEUE.running || []).some(j => String(j.issue) === String(c.issue));
+  const key = runKey(c);
+  const running = (QUEUE.running || []).some(j => String(j.issue) === String(c.issue) && (!j.repo || !c.repo || j.repo === c.repo));
   const pr = safeURL(c.pr);
   const acts = (running && QUEUE.can_run ? `<button class="btn danger" data-act="stop">Stop</button>` : "")
     + (!running && (c.exit || c.stalled) ? `<button class="btn" data-act="dismiss" title="Move this run's folder to archive/ so the board forgets it">Dismiss</button>` : "")
     + (c.diagnosis ? `<button class="btn" data-act="diagnosis" title="Why this run failed, from its logs">Diagnosis</button>`
-      : !running && ((c.exit && c.exit !== "ready" && c.exit !== "split") || c.stalled) ? `<button class="btn" data-act="diagnose" title="Run an audit agent over this run's logs (one paid session, a few minutes)"${DIAGNOSING.has(String(c.issue)) ? " disabled>Diagnosing…" : ">Diagnose"}</button>` : "")
+      : !running && ((c.exit && c.exit !== "ready" && c.exit !== "split") || c.stalled) ? `<button class="btn" data-act="diagnose" title="Run an audit agent over this run's logs (one paid session, a few minutes)"${DIAGNOSING.has(key) ? " disabled>Diagnosing…" : ">Diagnose"}</button>` : "")
     + (pr ? `<a class="btn primary" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">Open PR</a>` : "");
-  return `<article class="card tone-${esc(c.tone)}${String(c.issue) === PICK ? " picked" : ""}" data-n="${esc(c.issue)}">
+  return `<article class="card tone-${esc(c.tone)}${key === PICK ? " picked" : ""}" data-n="${esc(c.issue)}" data-run-id="${esc(c.run_id || "")}">
     <div class="c-top"><span class="c-n">#${esc(c.issue)}</span><span class="pill">${esc(c.status)}</span><span class="c-meta">${esc(c.meta)}</span></div>
     <button class="c-title${c.title ? "" : " none"}" data-act="pick">${esc(c.title || "untitled run")}</button>
     ${VIEW === "errors" ? `<div class="c-line">${diagram(c)}</div>` : ""}
@@ -447,9 +456,14 @@ function card(c) {
 
 // cards: the runs on disk, plus the queue's jobs that have not started writing yet.
 function cardsData() {
-  const by = new Map(RUNS.map(r => [String(r.issue), r]));
-  for (const j of QUEUE.running || []) if (!by.has(String(j.issue))) by.set(String(j.issue), { issue: j.issue, steps: [], live: "prepare" });
-  for (const j of QUEUE.queued || []) by.set(String(j.issue), { issue: j.issue, steps: [], queued: true });
+  const by = new Map(RUNS.map(r => [runKey(r), r]));
+  for (const j of QUEUE.running || []) {
+    const jk = (j.run_id && j.run_id.issue) ? "" : String(j.issue);
+    if (!RUNS.some(r => String(r.issue) === String(j.issue) && (!j.repo || !r.repo || j.repo === r.repo))) {
+      by.set(jk || String(j.issue), { issue: j.issue, repo: j.repo, steps: [], live: "prepare" });
+    }
+  }
+  for (const j of QUEUE.queued || []) by.set("queued-" + String(j.issue) + "-" + String(j.repo || ""), { issue: j.issue, repo: j.repo, steps: [], queued: true });
   const title = n => (ISSUES.find(i => String(i.number) === String(n)) || {}).title || "";
   const rank = c => c.tone === "run" ? 0 : c.stalled ? 1 : c.queued ? 2 : 3;
   return [...by.values()].map(r => derive({ ...r, title: r.title || title(r.issue) }))
@@ -689,30 +703,32 @@ $("grid").addEventListener("click", async e => {
     try { renderQueue(await post(withAgent("/api/stop"))); renderBoard(); } catch (err) { alert("cannot stop: " + err.message); }
     return;
   }
-  if (e.target.closest("[data-act=diagnosis]")) { openDiag(art.dataset.n); return; }
+  const key = art.dataset.runId || art.dataset.n;
+  if (e.target.closest("[data-act=diagnosis]")) { openDiag(key); return; }
   const db = e.target.closest("[data-act=diagnose]");
   if (db) {
-    DIAGNOSING.add(art.dataset.n); db.disabled = true; db.textContent = "Diagnosing…"; // the poll re-renders cards: the set keeps it disabled
+    DIAGNOSING.add(key); db.disabled = true; db.textContent = "Diagnosing…"; // the poll re-renders cards: the set keeps it disabled
     try {
-      const d = await post(withRepo("/api/diagnose?issue=" + encodeURIComponent(art.dataset.n)));
-      const r = RUNS.find(r => String(r.issue) === art.dataset.n); if (r) r.diagnosis = d;
-      openDiag(art.dataset.n); tick();
+      const d = await post(withRepo("/api/diagnose?" + runQuery(key, art.dataset.n)));
+      const r = RUNS.find(r => runKey(r) === key); if (r) r.diagnosis = d;
+      openDiag(key); tick();
     } catch (err) { alert("cannot diagnose: " + err.message); }
-    DIAGNOSING.delete(art.dataset.n); renderBoard();
+    DIAGNOSING.delete(key); renderBoard();
     return;
   }
   if (e.target.closest("[data-act=dismiss]")) {
-    try { await post("/api/dismiss?issue=" + encodeURIComponent(art.dataset.n)); if (PICK === art.dataset.n) pick(""); tick(); } catch (err) { alert("cannot dismiss: " + err.message); }
+    try { await post("/api/dismiss?" + runQuery(key, art.dataset.n)); if (PICK === key) pick(""); tick(); } catch (err) { alert("cannot dismiss: " + err.message); }
     return;
   }
-  pick(art.dataset.n === PICK ? "" : art.dataset.n);
+  pick(key === PICK ? "" : key);
 });
 // The diagnosis popup: what the auditor found, and a button to file it as a bug or a follow-up.
-let DIAG_N = "";
-function openDiag(n) {
-  const d = (RUNS.find(r => String(r.issue) === String(n)) || {}).diagnosis; if (!d) return;
-  DIAG_N = n;
-  $("diagTitle").textContent = `#${n}: ${d.title}`;
+let DIAG_KEY = "";
+function openDiag(key) {
+  const r = RUNS.find(r => runKey(r) === String(key)) || RUNS.find(r => String(r.issue) === String(key)) || {};
+  const d = r.diagnosis; if (!d) return;
+  DIAG_KEY = runKey(r) || String(key);
+  $("diagTitle").textContent = `#${r.issue || key}: ${d.title}`;
   $("diagKind").textContent = d.kind; $("diagKind").className = "kind " + d.kind;
   $("diagExit").textContent = "run exit: " + d.exit;
   $("diagCause").textContent = d.cause; $("diagFix").textContent = d.fix; $("diagIssue").textContent = d.title;
@@ -733,8 +749,8 @@ $("diagFile").addEventListener("click", async () => {
   if (link) { window.open(link, "_blank", "noopener"); return; }
   b.disabled = true; $("diagNote").textContent = "Creating…";
   try {
-    const { url } = await post(withRepo("/api/diagnosis-issue?issue=" + encodeURIComponent(DIAG_N)));
-    const r = RUNS.find(r => String(r.issue) === String(DIAG_N)); if (r && r.diagnosis) r.diagnosis.issue = url;
+    const { url } = await post(withRepo("/api/diagnosis-issue?" + runQuery(DIAG_KEY)));
+    const r = RUNS.find(r => runKey(r) === DIAG_KEY); if (r && r.diagnosis) r.diagnosis.issue = url;
     showFiled(url);
   } catch (err) { b.disabled = false; $("diagNote").textContent = "Cannot create: " + err.message; }
 });
@@ -781,7 +797,7 @@ async function tick() {
     if ((q.repo || "") !== SHOWN) { SHOWN = q.repo || ""; renderRepo(); if (SHOWN) loadIssues(false); else { renderIssues(); if (!LIST) toggleBrowser(true); } }
     renderBoard();
     $("detail").hidden = !PICK;
-    if (PICK) renderDetail(await fetch("/api/state?issue=" + encodeURIComponent(PICK)).then(r => r.json()));
+    if (PICK) renderDetail(await fetch("/api/state?" + runQuery(PICK)).then(r => r.json()));
   } catch (err) { $("boardNote").textContent = "cannot reach the server: " + err; }
 }
 tick(); setInterval(tick, 3000);

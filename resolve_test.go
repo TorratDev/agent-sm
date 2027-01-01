@@ -46,13 +46,14 @@ func TestResolveConflictsFinishesRebase(t *testing.T) {
 	t.Setenv("GIT_COMMITTER_NAME", "t")
 	t.Setenv("GIT_COMMITTER_EMAIL", "t@t")
 	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t"}
-	if !resolveConflicts(c) {
+	runObj := testRun(t, defaultProfile("pi"), c, filepath.Join(c.Scratch, "stats.jsonl"))
+	if !resolveConflicts(runObj) {
 		t.Fatal("resolveConflicts = false")
 	}
 	if b, _ := os.ReadFile(doc); string(b) != "main\nwork\n" {
 		t.Fatalf("doc.md = %q", b)
 	}
-	if out, _ := sh(repo, "git", "status"); strings.Contains(out, "rebase in progress") {
+	if out, _ := runObj.Sh(repo, "git", "status"); strings.Contains(out, "rebase in progress") {
 		t.Fatalf("rebase still in progress:\n%s", out)
 	}
 
@@ -67,7 +68,7 @@ func TestResolveConflictsFinishesRebase(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\n"+
 		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"done\\"}"}],"usage":{"cost":{"total":0.01}}}}'`+"\n", 0o755)
-	if resolveConflicts(c) {
+	if resolveConflicts(runObj) {
 		t.Fatal("conflict markers were accepted")
 	}
 }
@@ -105,7 +106,6 @@ func markerConflictRepo(t *testing.T) (repo, doc string) {
 }
 
 func TestResolveRejectsDiff3AndSeparatorMarkers(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
 	for _, marker := range []string{"=======\n", "||||||| base\n"} {
 		repo, doc := markerConflictRepo(t)
 		bin := t.TempDir()
@@ -114,7 +114,8 @@ echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","cont
 `, 0o755)
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t"}
-		if resolveConflicts(c) {
+		runObj := testRun(t, defaultProfile("pi"), c, filepath.Join(c.Scratch, "stats.jsonl"))
+		if resolveConflicts(runObj) {
 			t.Fatalf("marker %q was accepted", marker)
 		}
 		if b, _ := os.ReadFile(doc); !strings.Contains(string(b), strings.TrimSpace(marker)) {
@@ -124,39 +125,35 @@ echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","cont
 }
 
 func TestResolveEnforcesConflictedFileScope(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
 	repo, _ := markerConflictRepo(t)
 	bin := t.TempDir()
 	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf 'main\\nwork\\n' > doc.md\nprintf 'outside\\n' > outside.txt\n"+
 		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"edited outside\\"}"}],"usage":{"cost":{"total":0.01}}}}'`+"\n", 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t"}
-	if resolveConflicts(c) {
+	runObj := testRun(t, defaultProfile("pi"), c, filepath.Join(c.Scratch, "stats.jsonl"))
+	if resolveConflicts(runObj) {
 		t.Fatal("resolver edit outside the conflicted files was accepted")
 	}
 	if _, err := os.Stat(filepath.Join(repo, "outside.txt")); err != nil {
 		t.Fatal("resolver's outside file disappeared before caller could handle it")
 	}
-	ev, _ := os.ReadFile(eventsPath)
+	ev, _ := os.ReadFile(filepath.Join(c.Scratch, "events.jsonl"))
 	if !strings.Contains(string(ev), "resolver edited files outside") {
 		t.Fatalf("outside edit not reported: %s", ev)
 	}
 }
 
 func TestResolveHonorsRunBudgetBeforeSpawning(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
 	repo, _ := markerConflictRepo(t)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t", RunBudget: 1, Cost: 1}
-	if resolveConflicts(c) {
+	p := defaultProfile("pi")
+	p.RunLimit = 1
+	runObj := testRun(t, p, c, filepath.Join(c.Scratch, "stats.jsonl"))
+	if resolveConflicts(runObj) {
 		t.Fatal("over-budget resolveConflicts returned true")
 	}
-	ev, _ := os.ReadFile(eventsPath)
+	ev, _ := os.ReadFile(filepath.Join(c.Scratch, "events.jsonl"))
 	if !strings.Contains(string(ev), "run budget reached") {
 		t.Fatalf("resolve budget gate not reported: %s", ev)
 	}

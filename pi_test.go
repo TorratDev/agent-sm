@@ -36,14 +36,14 @@ func piOutput(t *testing.T, result string, cost *float64) string {
 }
 
 func TestPiArgsGiveOnlyEditStepsWriteTools(t *testing.T) {
-	read := strings.Join(piArgs(Plan, "opencode-go/glm-5.3-flash", "s.md", "p.md"), " ")
+	read := strings.Join(piArgs(steps[Plan], "opencode-go/glm-5.3-flash", "s.md", "p.md"), " ")
 	if !strings.Contains(read, "--tools read,grep,find,ls,bash ") || strings.Contains(read, "edit") {
 		t.Fatalf("read-only step args: %s", read)
 	}
 	if !strings.Contains(read, "--model opencode-go/glm-5.3-flash") || !strings.HasSuffix(read, "@p.md") {
 		t.Fatalf("model or message missing: %s", read)
 	}
-	edit := strings.Join(piArgs(Execute, piWorkModel, "s.md", "p.md"), " ")
+	edit := strings.Join(piArgs(steps[Execute], piWorkModel, "s.md", "p.md"), " ")
 	if !strings.Contains(edit, "--tools read,grep,find,ls,bash,edit,write ") {
 		t.Fatalf("edit step args: %s", edit)
 	}
@@ -90,23 +90,20 @@ func TestPiAgentReadsResultAndCost(t *testing.T) {
 	dir, scratch := t.TempDir(), t.TempDir()
 	writeFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
+	statsPath := filepath.Join(dir, "stats.jsonl")
 	p := defaultProfile("pi")
 	p.SessionLimit, p.RunLimit = 1, 5
-	useProfile(t, p)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(scratch, "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 
 	cost := 0.25
 	t.Setenv("SM_TEST_STDOUT", piOutput(t, `{"verdict":"PASS","reasons":["ok"]}`, &cost))
-	var r struct {
+	var res struct {
 		Verdict string
 		Reasons []string
 	}
 	c := &Ctx{Repo: dir, Scratch: scratch, Issue: 1}
-	if got := agent(c, Review, "review", &r); got != Ok || r.Verdict != "PASS" {
-		t.Fatalf("agent = %v, verdict %q", got, r.Verdict)
+	runObj := testRun(t, p, c, statsPath)
+	if got := agent(runObj, Review, "review", &res); got != Ok || res.Verdict != "PASS" {
+		t.Fatalf("agent = %v, verdict %q", got, res.Verdict)
 	}
 	if c.Cost != cost {
 		t.Fatalf("cost = %v, want %v", c.Cost, cost)
@@ -117,22 +114,19 @@ func TestPiAgentWithOutOfRangeUnitIndex(t *testing.T) {
 	dir, scratch := t.TempDir(), t.TempDir()
 	writeFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
+	statsPath := filepath.Join(dir, "stats.jsonl")
 	cost := 0.1
 	t.Setenv("SM_TEST_STDOUT", piOutput(t, `{"status":"evidence","evidence":"found"}`, &cost))
-	useProfile(t, defaultProfile("pi"))
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(scratch, "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	c := &Ctx{Repo: dir, Scratch: scratch, Issue: 1, Units: []Unit{{ID: "only"}}, UnitIdx: 4}
-	var r struct {
+	runObj := testRun(t, defaultProfile("pi"), c, statsPath)
+	var res struct {
 		Status   string
 		Evidence string
 	}
-	if got := agent(c, Investigate, "investigate", &r); got != Ok || r.Evidence != "found" {
-		t.Fatalf("out-of-range unit index: agent = %v, r=%+v", got, r)
+	if got := agent(runObj, Investigate, "investigate", &res); got != Ok || res.Evidence != "found" {
+		t.Fatalf("out-of-range unit index: agent = %v, r=%+v", got, res)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "stats.jsonl"))
+	b, err := os.ReadFile(statsPath)
 	if err != nil || !strings.Contains(string(b), `"unit":""`) {
 		t.Fatalf("stats did not leave the unit empty: %s %v", b, err)
 	}
@@ -176,12 +170,12 @@ if [ "$(wc -l < "$SM_TEST_CALLS")" -eq 1 ]; then printf '%s' "$SM_TEST_FAIL"; el
 		t.Setenv("SM_TEST_FAIL", string(fail)+"\n")
 		cost := 0.1
 		t.Setenv("SM_TEST_STDOUT", piOutput(t, `{"verdict":"PASS","reasons":[]}`, &cost))
-		useProfile(t, defaultProfile("pi"))
-		oldEvents, oldWaits := eventsPath, providerRetryWaits
-		eventsPath, providerRetryWaits = filepath.Join(scratch, "events.jsonl"), []time.Duration{0, 0}
-		t.Cleanup(func() { eventsPath, providerRetryWaits = oldEvents, oldWaits })
+		oldWaits := providerRetryWaits
+		providerRetryWaits = []time.Duration{0, 0}
+		t.Cleanup(func() { providerRetryWaits = oldWaits })
 
-		got := agent(&Ctx{Repo: dir, Scratch: scratch, Issue: 1}, Review, "review", new(any))
+		runObj := testRun(t, defaultProfile("pi"), &Ctx{Repo: dir, Scratch: scratch, Issue: 1}, filepath.Join(dir, "stats.jsonl"))
+		got := agent(runObj, Review, "review", new(any))
 		calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 		if n := strings.Count(string(calls), "\n"); got != tc.want || n != tc.calls {
 			t.Fatalf("%q: agent = %v after %d calls, want %v after %d", tc.err, got, n, tc.want, tc.calls)

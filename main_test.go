@@ -130,29 +130,40 @@ func TestUnitLoop(t *testing.T) {
 }
 
 func TestResume(t *testing.T) {
-	old := steps
-	defer func() { steps = old }()
-	steps[Review].Run = func(c *Ctx) Out { c.Verdict = "fine"; return Pass }
-	steps[Publish].Run = func(*Ctx) Out { return Ok }
+	table := defaultSteps()
+	table[Review].Run = func(r *Run) Out { r.Ctx.Verdict = "fine"; return Pass }
+	table[Publish].Run = func(*Run) Out { return Ok }
 	dir := t.TempDir()
-	saveCtx(&Ctx{Issue: 7, Scratch: dir, Repo: "old", Evidence: "kept"})
-
-	c := &Ctx{Issue: 7, Scratch: dir, Repo: "new"}
-	s, err := resume(c, "review")
-	if err != nil || s != Review || c.Repo != "new" || c.Evidence != "kept" {
-		t.Fatalf("resume = %v, %v, ctx %+v", s, err, c)
+	id := RunID{Repo: canonicalMainRepo(dir), Issue: 7, Attempt: 0}
+	if id.Repo == "" {
+		id.Repo = "old"
 	}
-	if e := run(c, s); e != Ready {
+	saveCtx(&Run{scratchDir: dir, Ctx: &Ctx{Issue: 7, Scratch: dir, Repo: id.Repo, Evidence: "kept"}})
+
+	r := testRun(t, defaultProfile("pi"), &Ctx{Issue: 7, Scratch: dir, Repo: id.Repo}, "")
+	r.ID = id
+	r.Steps = table
+	r.Record.RunID = id.String()
+	r.Record.Repo = id.Repo
+	s, err := resume(r, "review")
+	if err != nil || s != Review || r.Ctx.Repo != id.Repo || r.Ctx.Evidence != "kept" {
+		t.Fatalf("resume = %v, %v, ctx %+v", s, err, r.Ctx)
+	}
+	if e := run(r, s); e != Ready {
 		t.Errorf("resumed run = %v, want ready", e)
 	}
-	again := &Ctx{Issue: 7, Scratch: dir}
-	if _, err := resume(again, "publish"); err != nil || again.Verdict != "fine" {
-		t.Errorf("run did not save its steps: %v, %+v", err, again)
+	again := testRun(t, defaultProfile("pi"), &Ctx{Issue: 7, Scratch: dir, Repo: id.Repo}, "")
+	again.ID = id
+	again.Record.RunID = id.String()
+	again.Record.Repo = id.Repo
+	if _, err := resume(again, "publish"); err != nil || again.Ctx.Verdict != "fine" {
+		t.Errorf("run did not save its steps: %v, %+v", err, again.Ctx)
 	}
-	if _, err := resume(&Ctx{Issue: 7, Scratch: dir}, "prepare"); err == nil {
+	if _, err := resume(again, "prepare"); err == nil {
 		t.Error("--from prepare accepted")
 	}
-	if _, err := resume(&Ctx{Issue: 8, Scratch: dir}, "review"); err == nil {
+	wrong := testRun(t, defaultProfile("pi"), &Ctx{Issue: 8, Scratch: dir, Repo: id.Repo}, "")
+	if _, err := resume(wrong, "review"); err == nil {
 		t.Error("another issue's ctx.json accepted")
 	}
 }
@@ -206,7 +217,9 @@ func TestRunDirsFindsPageRuns(t *testing.T) {
 	retry := write("repos/abc/570/attempt-2", 0)
 	write("repos/abc/notanissue", 0)
 	got := runDirs(root)
-	if len(got) != 2 || got["424"] != cli || got["570"] != retry {
+	idCLI := RunID{Repo: "legacy-cli", Issue: 424, Attempt: 0}
+	idRetry := RunID{Repo: "legacy-repo-abc", Issue: 570, Attempt: 2}
+	if len(got) != 3 || got[idCLI] != cli || got[idRetry] != retry {
 		t.Fatalf("runDirs = %v", got)
 	}
 }
@@ -217,35 +230,39 @@ func TestDismissRunHidesEveryCopy(t *testing.T) {
 		os.MkdirAll(filepath.Join(root, rel), 0o755)
 		os.WriteFile(filepath.Join(root, rel, "events.jsonl"), []byte("{}\n"), 0o644)
 	}
-	if err := dismissRun(root, 359); err != nil {
+	idCLI := RunID{Repo: "legacy-cli", Issue: 359, Attempt: 0}
+	idRetry := RunID{Repo: "legacy-repo-abc", Issue: 359, Attempt: 2}
+	id570 := RunID{Repo: "legacy-repo-abc", Issue: 570, Attempt: 0}
+	if err := dismissRun(root, idRetry); err != nil {
 		t.Fatal(err)
 	}
-	if got := runDirs(root); len(got) != 1 || got["570"] == "" {
+	if got := runDirs(root); len(got) != 2 || got[id570] == "" || got[idCLI] == "" {
 		t.Fatalf("runDirs after dismiss = %v", got)
 	}
 	if moved, _ := filepath.Glob(filepath.Join(root, "archive", "*", "repos", "abc", "359", "attempt-2", "events.jsonl")); len(moved) != 1 {
 		t.Fatal("dismissed run was not kept under archive/")
 	}
-	if dismissRun(root, 359) == nil {
+	if dismissRun(root, idRetry) == nil {
 		t.Fatal("dismissing a gone run should fail")
 	}
 }
 
-func fake(t *testing.T, runs map[State]func(*Ctx) Out) {
-	old := steps
-	t.Cleanup(func() { steps = old })
-	for i := range steps {
-		o := steps[i].Outs[0] // Ok or Pass: the forward edge
-		steps[i].Run = func(*Ctx) Out { return o }
+func fake(t *testing.T, runs map[State]func(*Run) Out) *StepTable {
+	t.Helper()
+	table := defaultSteps()
+	for i := range table {
+		o := table[i].Outs[0] // Ok or Pass: the forward edge
+		table[i].Run = func(*Run) Out { return o }
 	}
 	for s, f := range runs {
-		steps[s].Run = f
+		table[s].Run = f
 	}
+	return table
 }
 
 func testGit(t *testing.T, repo string, args ...string) string {
 	t.Helper()
-	out, err := sh(repo, "git", args...)
+	out, err := shWithProfile(Profile{}, context.Background(), repo, "git", args...)
 	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
 	}
@@ -286,15 +303,18 @@ esac
 
 func TestWriteStatsRecordsTimeRepoAndSharedPath(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("SM_STATS", "")
-	t.Setenv("SM_SCRATCH_ROOT", root)
-	writeStats(&Stats{Repo: "/src/app", Issue: 7})
-	b, err := os.ReadFile(filepath.Join(root, "stats.jsonl"))
+	path := filepath.Join(root, "stats.jsonl")
+	id := RunID{Repo: "/src/app", Issue: 7, Attempt: 1}
+	w := NewStatsWriter(path, id)
+	if err := w.Write(&Stats{Repo: "/src/app", Issue: 7}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var st Stats
-	if err := json.Unmarshal(b, &st); err != nil || st.Repo != "/src/app" || st.Issue != 7 {
+	if err := json.Unmarshal(b, &st); err != nil || st.Repo != "/src/app" || st.Issue != 7 || st.RunID != id.String() || st.Attempt != 1 {
 		t.Fatalf("got %+v, %v", st, err)
 	}
 	if _, err := time.Parse(time.RFC3339, st.T); err != nil {
@@ -315,16 +335,19 @@ func TestFollowUpReason(t *testing.T) {
 		{Ctx{}, GaveUp, false},
 		{Ctx{Partial: true}, Stopped, false},
 	} {
-		if got := followUpReason(&tc.c, tc.exit) != ""; got != tc.want {
+		r := &Run{Ctx: &tc.c, Rounds: tc.c.Rounds}
+		if got := followUpReason(r, tc.exit) != ""; got != tc.want {
 			t.Errorf("followUpReason(%+v, %s) set = %v, want %v", tc.c, tc.exit, got, tc.want)
 		}
 	}
 }
 
 func TestFollowUpBodyFallsBackToRawNotes(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
 	c := &Ctx{Scratch: t.TempDir(), Summary: "did a", Evidence: "open b", RunBudget: 1, CostUnknown: 1} // over budget: no session runs
-	if got := followUpBody(c, "split"); !strings.Contains(got, "did a") || !strings.Contains(got, "open b") {
+	p := defaultProfile("pi")
+	p.RunLimit = 1
+	r := testRun(t, p, c, "")
+	if got := followUpBody(r, "split"); !strings.Contains(got, "did a") || !strings.Contains(got, "open b") {
 		t.Fatalf("followUpBody = %q", got)
 	}
 }
@@ -358,7 +381,7 @@ esac
 	t.Setenv("SM_EPIC", "")          // no epic: the follow-up is still filed
 	t.Setenv("OPENCODE_API_KEY", "") // no duplicate check, so no call to the real Jev
 	c := &Ctx{Repo: dir, Scratch: dir, Issue: 5, Title: "t", Level: levelPR, Partial: true, PR: "42", RunBudget: 1, CostUnknown: 1}
-	followUp(c, Ready)
+	followUp(testRun(t, defaultProfile("pi"), c, ""), Ready)
 	b, _ := os.ReadFile(log)
 	got := string(b)
 	for _, want := range []string{"Created by: PR #42, which delivers part of #5", "issues/5/sub_issues|-F|sub_issue_id=9001|", "pr|comment|42|--body|This PR delivers part of #5. The remaining work is in #77, a new sub-issue of #5."} {
@@ -377,7 +400,7 @@ printf '%s|' "$@" >> "`+log+`"; echo >> "`+log+`"
 `, 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	c := &Ctx{Repo: dir, Scratch: dir, Issue: 5, Title: "t", Level: levelPR, Feedback: "Planner's breakdown:\n- piece one", RunBudget: 1, CostUnknown: 1}
-	followUp(c, SplitExit)
+	followUp(testRun(t, defaultProfile("pi"), c, ""), SplitExit)
 	b, _ := os.ReadFile(log)
 	got := string(b)
 	if strings.Contains(got, "issue|create") || !strings.Contains(got, "issue|comment|5|") || !strings.Contains(got, "piece one") {
@@ -392,10 +415,6 @@ func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
 	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
 	p := defaultProfile("pi")
 	p.SessionLimit, p.RunLimit = 1, 5
-	useProfile(t, p)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(scratch, "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	cost := 0.1
 	for _, tc := range []struct {
 		result          string
@@ -414,7 +433,11 @@ func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
 	} {
 		t.Setenv("SM_TEST_STDOUT", piOutput(t, tc.result, &cost))
 		c := &Ctx{Repo: dir, Scratch: scratch, RunBudget: 5, Partial: tc.executorPartial}
-		if got := review(c); got != tc.want {
+		r := testRun(t, p, c, filepath.Join(dir, "stats.jsonl"))
+		if tc.want == Pass {
+			r.Record.CandidateTree = testGit(t, dir, "write-tree") // or skip git if not a repo
+		}
+		if got := review(r); got != tc.want {
 			t.Fatalf("%s: review = %v, want %v", tc.result, got, tc.want)
 		}
 		if c.Partial != tc.partial || (tc.partial && tc.executorPartial && tc.want == Pass && !strings.Contains(c.Feedback, "copy-gate bounds")) {
@@ -423,7 +446,7 @@ func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
 		if tc.want == Invalid && (c.rejected == "" || c.Partial != true) {
 			t.Fatalf("%s: rejection not reported or Partial cleared: rejected=%q Partial=%v", tc.result, c.rejected, c.Partial)
 		}
-		if tc.partial && followUpReason(c, Ready) == "" {
+		if tc.partial && followUpReason(r, Ready) == "" {
 			t.Fatal("a partial PASS must need a follow-up")
 		}
 	}
@@ -431,15 +454,18 @@ func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
 
 func TestReviewVerdictFeedbackAndPartial(t *testing.T) {
 	c := &Ctx{Partial: true}
-	if got := applyReviewResult(c, "PASS", []string{"ok"}, nil); got != Invalid || !c.Partial || c.rejected == "" {
+	r := &Run{Ctx: c}
+	if got := applyReviewResult(r, "PASS", []string{"ok"}, nil); got != Invalid || !c.Partial || c.rejected == "" {
 		t.Fatalf("partial PASS without remaining = %v, Partial=%v, rejected=%q", got, c.Partial, c.rejected)
 	}
 	c = &Ctx{}
-	if got := applyReviewResult(c, "SPLIT", []string{"too big", "two parts"}, nil); got != Split || !strings.Contains(c.Feedback, "too big") || !strings.Contains(c.Feedback, "two parts") {
+	r = &Run{Ctx: c}
+	if got := applyReviewResult(r, "SPLIT", []string{"too big", "two parts"}, nil); got != Split || !strings.Contains(c.Feedback, "too big") || !strings.Contains(c.Feedback, "two parts") {
 		t.Fatalf("SPLIT = %v, Feedback=%q", got, c.Feedback)
 	}
 	c = &Ctx{}
-	if got := applyReviewResult(c, "PASS", []string{"ok"}, []string{"still open"}); got != Pass || !c.Partial || !strings.Contains(c.Feedback, "still open") {
+	r = &Run{Ctx: c}
+	if got := applyReviewResult(r, "PASS", []string{"ok"}, []string{"still open"}); got != Pass || !c.Partial || !strings.Contains(c.Feedback, "still open") {
 		t.Fatalf("PASS with remaining = %v, Partial=%v, Feedback=%q", got, c.Partial, c.Feedback)
 	}
 }
@@ -494,10 +520,6 @@ func TestRePlanClearsStaleStateAndValidationKeepsCtx(t *testing.T) {
 	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
 	p := defaultProfile("pi")
 	p.SessionLimit, p.RunLimit = 1, 5
-	useProfile(t, p)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(scratch, "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	cost := 0.1
 
 	// A semantic failure must be rejected, set c.rejected and leave Ctx untouched.
@@ -505,7 +527,9 @@ func TestRePlanClearsStaleStateAndValidationKeepsCtx(t *testing.T) {
 	t.Setenv("SM_TEST_STDOUT", piOutput(t, bad, &cost))
 	c := &Ctx{Repo: dir, Scratch: scratch, RunBudget: 5, Rounds: 1, Objective: "old", Files: []string{"old.go"},
 		Evidence: "keep evidence", Handoff: "keep handoff", LastRevise: "keep revise", UnitIdx: 3, BlockedUnits: 2}
-	if got := plan(c); got != Invalid {
+	r := testRun(t, p, c, filepath.Join(dir, "stats.jsonl"))
+	r.Rounds = 1
+	if got := plan(r); got != Invalid {
 		t.Fatalf("empty-files plan = %v, want invalid", got)
 	}
 	if c.rejected == "" || c.Objective != "old" || len(c.Files) != 1 || c.Evidence != "keep evidence" ||
@@ -518,7 +542,7 @@ func TestRePlanClearsStaleStateAndValidationKeepsCtx(t *testing.T) {
 	t.Setenv("SM_TEST_STDOUT", piOutput(t, good, &cost))
 	c.rejected = ""
 	c.Summary = "blocked because x"
-	if got := plan(c); got != Direct {
+	if got := plan(r); got != Direct {
 		t.Fatalf("re-plan = %v, want direct", got)
 	}
 	if c.Objective != "new" || len(c.Files) != 1 || c.Files[0] != "new.go" || c.UnitIdx != 0 || c.BlockedUnits != 0 ||
@@ -529,19 +553,16 @@ func TestRePlanClearsStaleStateAndValidationKeepsCtx(t *testing.T) {
 
 func TestInvestigateUnitIndexBounds(t *testing.T) {
 	for _, idx := range []int{-1, 1, 5} {
-		old := eventsPath
-		eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-		c := &Ctx{Units: []Unit{{ID: "a", Title: "t"}}, UnitIdx: idx}
-		if got := investigate(c); got != Blocked {
+		c := &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, Units: []Unit{{ID: "a", Title: "t"}}, UnitIdx: idx}
+		if got := investigate(testRun(t, defaultProfile("pi"), c, "")); got != Blocked {
 			t.Fatalf("UnitIdx %d = %v, want blocked", idx, got)
 		}
-		eventsPath = old
 	}
 }
 
 func TestCheckFailsClosedWithoutFiles(t *testing.T) {
-	c := &Ctx{}
-	if got := check(c); got != Fail || !strings.Contains(c.Feedback, "no files") {
+	c := &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1}
+	if got := check(testRun(t, defaultProfile("pi"), c, "")); got != Fail || !strings.Contains(c.Feedback, "no files") {
 		t.Fatalf("empty Files check = %v, Feedback=%q", got, c.Feedback)
 	}
 }
@@ -561,11 +582,8 @@ func newCheckRepo(t *testing.T, files map[string]string) string {
 }
 
 func TestScopeGateChecksBothSidesOfRename(t *testing.T) {
-	useProfile(t, func() Profile {
-		p := defaultProfile("pi")
-		p.Checks = []string{"true"}
-		return p
-	}())
+	p := defaultProfile("pi")
+	p.Checks = []string{"true"}
 	for name, tc := range map[string]struct {
 		files []string
 		bad   string
@@ -575,15 +593,15 @@ func TestScopeGateChecksBothSidesOfRename(t *testing.T) {
 	} {
 		repo := newCheckRepo(t, map[string]string{"old.txt": "content\n"})
 		testGit(t, repo, "mv", "old.txt", "new.txt")
-		c := &Ctx{Repo: repo, Scratch: t.TempDir(), Files: tc.files}
-		if got := check(c); got != Fail || !strings.Contains(c.Feedback, tc.bad) {
+		c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Files: tc.files}
+		if got := check(testRun(t, p, c, "")); got != Fail || !strings.Contains(c.Feedback, tc.bad) {
 			t.Fatalf("%s: check = %v, Feedback=%q", name, got, c.Feedback)
 		}
 	}
 	repo := newCheckRepo(t, map[string]string{"old.txt": "content\n"})
 	testGit(t, repo, "mv", "old.txt", "new.txt")
-	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Files: []string{"old.txt", "new.txt"}}
-	if got := check(c); got != Pass {
+	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Files: []string{"old.txt", "new.txt"}}
+	if got := check(testRun(t, p, c, "")); got != Pass {
 		t.Fatalf("both rename paths in scope: check = %v, Feedback=%q", got, c.Feedback)
 	}
 }
@@ -593,12 +611,9 @@ func TestFormatterOutOfScopeEditsAreRevertedAndReported(t *testing.T) {
 	p := defaultProfile("pi")
 	p.Checks = []string{"true"}
 	p.Format = "printf 'reformatted\\n' > other.txt"
-	useProfile(t, p)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
-	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Files: []string{"allowed.txt"}}
-	if got := check(c); got != Pass {
+	scratch := t.TempDir()
+	c := &Ctx{Repo: repo, Scratch: scratch, Issue: 1, Files: []string{"allowed.txt"}}
+	if got := check(testRun(t, p, c, "")); got != Pass {
 		t.Fatalf("formatter out-of-scope edit looped/fail: %v: %s", got, c.Feedback)
 	}
 	if b, _ := os.ReadFile(filepath.Join(repo, "other.txt")); strings.TrimSpace(string(b)) != "untouched" {
@@ -607,15 +622,15 @@ func TestFormatterOutOfScopeEditsAreRevertedAndReported(t *testing.T) {
 	if !strings.Contains(c.Feedback, "formatter changed files outside") || !strings.Contains(c.Feedback, "other.txt") {
 		t.Fatalf("formatter edit not reported distinctly: %q", c.Feedback)
 	}
-	ev, _ := os.ReadFile(eventsPath)
+	ev, _ := os.ReadFile(filepath.Join(scratch, "events.jsonl"))
 	if !strings.Contains(string(ev), `"event":"formatter-out-of-scope"`) {
 		t.Fatalf("formatter-out-of-scope event missing: %s", ev)
 	}
 }
 
 func TestFollowUpReasonUsesActualExecuteRounds(t *testing.T) {
-	c := &Ctx{Rounds: maxExecute + 1}
-	if got := followUpReason(c, GaveUp); !strings.Contains(got, "4 execute rounds without a PASS") {
+	r := &Run{Ctx: &Ctx{}, Rounds: maxExecute + 1}
+	if got := followUpReason(r, GaveUp); !strings.Contains(got, "4 execute rounds without a PASS") {
 		t.Fatalf("followUpReason = %q", got)
 	}
 }
@@ -634,38 +649,37 @@ func TestConflictMarkerExprCoversAllMarkers(t *testing.T) {
 }
 
 func TestOutOfGraphBudgetGating(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
-	c := &Ctx{Scratch: t.TempDir(), Summary: "did a", Evidence: "open b", RunBudget: 1, Cost: 1}
-	if got := followUpBody(c, "split"); !strings.Contains(got, "did a") || !strings.Contains(got, "open b") {
+	p := defaultProfile("pi")
+	p.RunLimit = 1
+	scratch := t.TempDir()
+	c := &Ctx{Repo: scratch, Scratch: scratch, Issue: 1, Summary: "did a", Evidence: "open b", RunBudget: 1, Cost: 1}
+	r := testRun(t, p, c, "")
+	if got := followUpBody(r, "split"); !strings.Contains(got, "did a") || !strings.Contains(got, "open b") {
 		t.Fatalf("over-budget followUpBody = %q", got)
 	}
-	ev, _ := os.ReadFile(eventsPath)
+	ev, _ := os.ReadFile(filepath.Join(scratch, "events.jsonl"))
 	if !strings.Contains(string(ev), `"before":"summarize"`) {
 		t.Fatalf("followUpBody did not gate on budget: %s", ev)
 	}
 }
 
 func TestPiAgentCancellationAndPreSpawnBudget(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
-	saved := runCtx
+	p := defaultProfile("pi")
+	p.RunLimit = 1
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	runCtx = cancelled
-	defer func() { runCtx = saved }()
-	c := &Ctx{Scratch: t.TempDir(), RunBudget: 1, Cost: 0}
-	if got, _ := piAgent(c, Review, "review", new(any), nil); got != Cancelled {
+	c := &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, Cost: 0}
+	r := testRun(t, p, c, "")
+	r.Root = cancelled
+	if got, _ := piAgent(r, Review, "review", new(any), nil); got != Cancelled {
 		t.Fatalf("cancelled piAgent = %v, want cancelled", got)
 	}
-	runCtx = context.Background()
 	for _, tc := range []*Ctx{
-		{RunBudget: 1, Cost: 1},
-		{RunBudget: 1, CostUnknown: 1},
+		{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, Cost: 1},
+		{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, CostUnknown: 1},
 	} {
-		tc.Scratch = t.TempDir()
-		if got, _ := piAgent(tc, Review, "review", new(any), nil); got != OverBudget {
+		r2 := testRun(t, p, tc, "")
+		if got, _ := piAgent(r2, Review, "review", new(any), nil); got != OverBudget {
 			t.Fatalf("pre-spawn over-budget piAgent = %v, want over-budget", got)
 		}
 	}
@@ -679,7 +693,7 @@ func TestDiagnosis(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(`{"exit":"errored"}`+"\n"), 0o644)
 	// a second click while an audit runs starts no second session
 	diagnosing.Store(dir, true)
-	if _, err := diagnoseRun(dir, dir, "errored", settings); err == nil {
+	if _, err := diagnoseRun(context.Background(), dir, dir, "errored", settings); err == nil {
 		t.Fatal("a second audit of the same run started")
 	}
 	diagnosing.Delete(dir)
@@ -693,7 +707,7 @@ func TestDiagnosis(t *testing.T) {
 	if rs, _ := readRun(dir, time.Now()); rs.Diagnosis == nil || rs.Diagnosis.Kind != "bug" {
 		t.Fatalf("readRun diagnosis = %+v", rs.Diagnosis)
 	}
-	if url, err := fileDiagnosis(dir, "/nonexistent", 1); err != nil || url != "https://x/issues/3" {
+	if url, err := fileDiagnosis(context.Background(), settings, dir, "/nonexistent", 1); err != nil || url != "https://x/issues/3" {
 		t.Fatalf("fileDiagnosis = %q, %v", url, err)
 	}
 }

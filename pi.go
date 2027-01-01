@@ -67,19 +67,24 @@ const (
 // result. It returns Ok, or why there is no result: Invalid (missing or off-schema output), Timeout
 // or OverBudget. unreachable reports an Invalid session that died because the provider could not
 // be reached, so a retry may succeed.
-func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTranscript) (res Out, unreachable bool) {
-	step := steps[state]
-	if runCtx.Err() != nil {
+func piAgent(r *Run, state State, prompt string, out any, transcript *agentTranscript) (res Out, unreachable bool) {
+	c := r.Ctx
+	step := r.Step(state)
+	if r.Root.Err() != nil {
 		return Cancelled, false
 	}
-	limit := settings.SessionLimit
-	if c.RunBudget > 0 {
-		if budgetExhausted(c) { // reject before spawning: no budget left means no session at all
-			return OverBudget, false
-		}
-		limit = min(limit, c.RunBudget-c.Cost)
+	resv, ok := r.Budget.Reserve(r.Profile.SessionLimit)
+	if !ok { // reject before spawning: no budget left or tainted means no session at all
+		return OverBudget, false
 	}
-	ctx, cancel := context.WithTimeout(runCtx, time.Duration(settings.TimeoutMinutes*float64(time.Minute)))
+	committed := false
+	defer func() {
+		if !committed {
+			r.Budget.Commit(resv, 0, true)
+		}
+	}()
+	limit := resv.Limit
+	ctx, cancel := context.WithTimeout(r.Root, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
 	defer cancel()
 	var dir string
 	var err error
@@ -88,7 +93,7 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 	} else {
 		dir, err = os.MkdirTemp(c.Scratch, "pi-")
 		if err != nil {
-			logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+			r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 			return Invalid, false
 		}
 		defer os.RemoveAll(dir)
@@ -96,25 +101,26 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 	// pi reads its system prompt and the user message from files: argv has a size limit on Windows.
 	systemPath, messagePath := filepath.Join(dir, "system.md"), filepath.Join(dir, "prompt.md")
 	message := prompt + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + step.Schema
-	if err := os.WriteFile(systemPath, []byte(rolePrompt(state)), 0o600); err != nil {
-		logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+	if err := os.WriteFile(systemPath, []byte(rolePrompt(r.Profile, step)), 0o600); err != nil {
+		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
 	}
 	if err := os.WriteFile(messagePath, []byte(message), 0o600); err != nil {
-		logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
 	}
-	model := stepModel(step)
-	args := piArgs(state, model, systemPath, messagePath)
+	model := stepModel(r.Profile, step)
+	args := piArgs(step, model, systemPath, messagePath)
 	if transcript != nil {
 		if err := transcript.request(args, state, cancel); err != nil {
-			logEvent(map[string]any{"event": "transcript-error", "err": err.Error()})
+			r.Event(map[string]any{"event": "transcript-error", "err": err.Error()})
 			return Invalid, false
 		}
 	}
-	if !sandboxOff {
-		if err := piAuth(ctx, model, settings.TimeoutMinutes); err != nil {
-			logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+	sbCfg := r.effectiveSandbox()
+	if !sbCfg.Off {
+		if err := piAuth(ctx, model, r.Profile.TimeoutMinutes); err != nil {
+			r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 			return Invalid, false
 		}
 	}
@@ -122,9 +128,14 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 	if state == Diagnose {
 		files = c.Scratch // the auditor reads the run's run.log, events.jsonl, ctx.json and transcripts there
 	}
-	cmd, err := sandboxed(ctx, c.Repo, files, step.Edit, args)
+	scratchMount, err := r.scratchSpec(state)
 	if err != nil {
-		logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
+		return Invalid, false
+	}
+	cmd, err := sandboxed(ctx, sbCfg, r.Profile, c.Repo, files, step.Edit, scratchMount, args)
+	if err != nil {
+		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
 	}
 	diagnostics := &boundedOutput{limit: 64 << 10}
@@ -137,16 +148,16 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 		perr = cmd.Start()
 	}
 	if perr != nil {
-		logEvent(map[string]any{"event": "agent-error", "err": perr.Error()})
+		r.Event(map[string]any{"event": "agent-error", "err": perr.Error()})
 		return Invalid, false
 	}
 
-	st := &Stats{Provider: "pi", Repo: c.Repo, Issue: c.Issue, State: state.String(), Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
+	st := &Stats{Provider: "pi", RunID: r.ID.String(), Attempt: r.ID.Attempt, Repo: c.Repo, Issue: c.Issue, State: step.Name, Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
 	if state == Investigate && c.UnitIdx >= 0 && c.UnitIdx < len(c.Units) {
 		st.Unit = c.Units[c.UnitIdx].ID
 	}
 	start := time.Now()
-	prog := &progress{c: c, state: state, unit: st.Unit, start: start}
+	prog := &progress{r: r, c: c, state: state, unit: st.Unit, start: start}
 	var reader io.Reader = stdout
 	if transcript != nil {
 		reader = io.TeeReader(stdout, transcript.stdout)
@@ -223,26 +234,28 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 	}
 	runErr := cmd.Wait()
 	if err := sc.Err(); err != nil {
-		logEvent(map[string]any{"event": "agent-error", "err": err.Error()})
+		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		runErr = err
 	}
 	st.DurationMs = int(time.Since(start).Milliseconds())
 	st.Killed = ctx.Err() != nil && len(result) == 0
 	prog.flush(true)
-	c.Cost += st.CostUSD
 	st.UsageUnknown = !usageReported
-	if st.UsageUnknown {
-		c.CostUnknown++
-	}
+	r.Budget.Commit(resv, st.CostUSD, usageReported)
+	committed = true
+	snap := r.Budget.Snapshot()
+	c.Cost, c.CostUnknown = snap.Spent, snap.Unknown
 	defer func() {
 		st.Outcome, st.OK = res.String(), res == Ok
-		writeStats(st)
-		logEvent(map[string]any{"event": "agent", "stats": st})
+		if err := r.Stats.Write(st); err != nil {
+			r.Event(map[string]any{"event": "stats-error", "err": err.Error()})
+		}
+		r.Event(map[string]any{"event": "agent", "stats": st})
 	}()
-	if runCtx.Err() != nil { // SIGINT/SIGTERM, not an invalid answer or a timeout
+	if r.Root.Err() != nil { // SIGINT/SIGTERM, not an invalid answer or a timeout
 		return Cancelled, false
 	}
-	if st.CostUSD >= limit {
+	if limit > 0 && st.CostUSD >= limit {
 		return OverBudget, false
 	}
 	if ctx.Err() == context.DeadlineExceeded && len(result) == 0 {
@@ -255,12 +268,12 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 		} else if runErr != nil {
 			detail = runErr.Error()
 		}
-		logEvent(map[string]any{"event": "agent-error", "err": detail, "stderr": tail(diagnostics.String(), 1500)})
+		r.Event(map[string]any{"event": "agent-error", "err": detail, "stderr": tail(diagnostics.String(), 1500)})
 		return Invalid, agentErr != nil && providerUnreachable.MatchString(agentErr.Error())
 	}
 	result = answerJSON(result)
 	if err := validateResult(result, step.Schema, out); err != nil {
-		logEvent(map[string]any{"event": "invalid-result", "err": err.Error()})
+		r.Event(map[string]any{"event": "invalid-result", "err": err.Error()})
 		c.rejected = err.Error()
 		return Invalid, false
 	}
@@ -332,9 +345,9 @@ func escapeControlChars(s string) string {
 // piArgs builds the pi command line. The message is passed as an @file so long prompts never
 // reach argv. Every step gets a shell: the sandbox, not a command list, limits what it reaches,
 // and steps that do not edit see the worktree read-only.
-func piArgs(state State, model, systemPath, messagePath string) []string {
+func piArgs(step Step, model, systemPath, messagePath string) []string {
 	tools := "read,grep,find,ls,bash"
-	if steps[state].Edit {
+	if step.Edit {
 		tools += ",edit,write"
 	}
 	return []string{"-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills",

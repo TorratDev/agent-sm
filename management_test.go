@@ -680,10 +680,10 @@ func TestManagementProfileAndCredentialIsolation(t *testing.T) {
 	defer func() { settings = old }()
 	t.Setenv("GH_TOKEN", "service-write-token")
 	t.Setenv("JIRA_API_TOKEN", "jira-write-token")
-	if strings.Contains(strings.Join(cleanAgentEnv(), "\n"), "write-token") {
+	if strings.Contains(strings.Join(cleanAgentEnv(m.profile), "\n"), "write-token") {
 		t.Fatal("credentials leaked")
 	}
-	if strings.Contains(strings.Join(sandboxEnv(), "\n"), "write-token") {
+	if strings.Contains(strings.Join(sandboxEnv(m.profile), "\n"), "write-token") {
 		t.Fatal("worker tracker access retained")
 	}
 }

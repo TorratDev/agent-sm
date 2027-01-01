@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,17 +26,17 @@ const jevMinConfidence = 0.9
 // duplicateIssue returns the URL of an open issue labelled label that already asks for the
 // new issue's work, or "" to file it. It fails open: without OPENCODE_API_KEY, open issues
 // or a confident answer from Jev, the issue is filed as before.
-func duplicateIssue(repo, label, title, body string) string {
+func duplicateIssue(r *Run, label, title, body string) string {
 	key := os.Getenv("OPENCODE_API_KEY")
 	if key == "" {
 		return ""
 	}
-	out, err := sh(repo, "gh", "issue", "list", "--state", "open", "--label", label, "--limit", "254", "--json", "number,title,body,url")
+	out, err := r.Sh(r.Ctx.Repo, "gh", "issue", "list", "--state", "open", "--label", label, "--limit", "254", "--json", "number,title,body,url")
 	var open []openIssue
 	if err != nil || json.Unmarshal([]byte(out), &open) != nil {
 		return ""
 	}
-	return pickDuplicate(key, label, title, body, open)
+	return pickDuplicate(r, key, label, title, body, open)
 }
 
 type openIssue struct {
@@ -44,7 +45,7 @@ type openIssue struct {
 }
 
 // pickDuplicate asks Jev which of open (at most 254, so 255 options with "new") the new issue repeats.
-func pickDuplicate(key, label, title, body string, open []openIssue) string {
+func pickDuplicate(r *Run, key, label, title, body string, open []openIssue) string {
 	if len(open) == 0 {
 		return ""
 	}
@@ -69,24 +70,35 @@ func pickDuplicate(key, label, title, body string, open []openIssue) string {
 			Confidence float64
 		}
 	}
-	if err := jevAsk(key, req, &res); err != nil {
-		logEvent(map[string]any{"event": "jev-error", "err": err.Error()})
+	var ctx context.Context
+	if r != nil {
+		ctx = r.Root
+	}
+	if err := jevAsk(ctx, key, req, &res); err != nil {
+		if r != nil {
+			r.Event(map[string]any{"event": "jev-error", "err": err.Error()})
+		}
 		return ""
 	}
 	a := res.Answers["duplicate"]
-	logEvent(map[string]any{"event": "jev-duplicate", "label": label, "choice": a.Choice, "confidence": a.Confidence})
+	if r != nil {
+		r.Event(map[string]any{"event": "jev-duplicate", "label": label, "choice": a.Choice, "confidence": a.Confidence})
+	}
 	if a.Confidence < jevMinConfidence {
 		return ""
 	}
 	return urls[a.Choice] // "" for "new" or an option Jev was not given
 }
 
-func jevAsk(key string, req, out any) error {
+func jevAsk(ctx context.Context, key string, req, out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	r, err := http.NewRequestWithContext(runCtx, http.MethodPost, jevURL, bytes.NewReader(b))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, jevURL, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}

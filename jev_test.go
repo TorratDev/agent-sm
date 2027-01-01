@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -27,9 +28,6 @@ func fakeJev(t *testing.T, status int, choice string, confidence float64) *map[s
 	old := jevURL
 	jevURL = srv.URL
 	t.Cleanup(func() { jevURL = old })
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(t.TempDir(), "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
 	return &got
 }
 
@@ -52,7 +50,7 @@ func TestPickDuplicate(t *testing.T) {
 		{"endpoint refuses (e.g. free model gone)", 403, "9", 0.99, ""},
 	} {
 		got := fakeJev(t, tc.status, tc.choice, tc.confidence)
-		if url := pickDuplicate("k", "follow-up", "Add retries", "Retry the download step", open); url != tc.want {
+		if url := pickDuplicate(nil, "k", "follow-up", "Add retries", "Retry the download step", open); url != tc.want {
 			t.Fatalf("%s: url = %q, want %q", tc.name, url, tc.want)
 		}
 		q := (*got)["questions"].(map[string]any)["duplicate"].(map[string]any)
@@ -62,7 +60,7 @@ func TestPickDuplicate(t *testing.T) {
 			t.Fatalf("%s: request = %v", tc.name, *got)
 		}
 	}
-	if url := pickDuplicate("k", "bug", "t", "b", nil); url != "" {
+	if url := pickDuplicate(nil, "k", "bug", "t", "b", nil); url != "" {
 		t.Fatalf("no open issues: url = %q", url)
 	}
 }
@@ -75,13 +73,17 @@ func TestDuplicateIssueNeedsAKey(t *testing.T) {
 	old := jevURL
 	jevURL = srv.URL
 	defer func() { jevURL = old }()
-	if url := duplicateIssue(os.TempDir(), "bug", "t", "b"); url != "" || called {
+	r, err := NewRun(RunID{Repo: os.TempDir(), Issue: 1}, defaultProfile("pi"), context.Background(), RunOptions{ScratchDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url := duplicateIssue(r, "bug", "t", "b"); url != "" || called {
 		t.Fatalf("without a key: url = %q, Jev called = %v", url, called)
 	}
 }
 
 func TestFollowUpCommentsOnADuplicate(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
+	p := defaultProfile("pi")
 	dir := t.TempDir()
 	log := filepath.Join(dir, "gh.log")
 	writeFile(t, filepath.Join(dir, "gh"), `#!/bin/sh
@@ -95,7 +97,11 @@ esac
 	t.Setenv("OPENCODE_API_KEY", "k")
 	fakeJev(t, 200, "77", 0.95)
 	c := &Ctx{Repo: dir, Scratch: dir, Issue: 5, Title: "t", Level: levelPR, Partial: true, PR: "42", RunBudget: 1, CostUnknown: 1}
-	followUp(c, Ready)
+	r, err := NewRun(RunID{Repo: dir, Issue: 5}, p, context.Background(), RunOptions{Ctx: c, ScratchDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	followUp(r, Ready)
 	b, _ := os.ReadFile(log)
 	got := string(b)
 	if strings.Contains(got, "issue|create") || !strings.Contains(got, "issue|comment|77|") ||

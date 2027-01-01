@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,16 +26,17 @@ var (
 // handledElsewhere says why this run has nothing left to do: the issue is closed, or another
 // attempt's PR for it is open. "" means go on. A gh error fails open: the guard only saves work.
 // A merged PR alone does not stop the run: a partial fix ("Refs #N") leaves the issue open on purpose.
-func handledElsewhere(c *Ctx) string {
+func handledElsewhere(r *Run) string {
+	c := r.Ctx
 	n := strconv.Itoa(c.Issue)
-	if out, err := sh(c.Repo, "gh", "issue", "view", n, "--json", "state", "--jq", ".state"); err == nil && strings.TrimSpace(out) == "CLOSED" {
+	if out, err := r.Sh(c.Repo, "gh", "issue", "view", n, "--json", "state", "--jq", ".state"); err == nil && strings.TrimSpace(out) == "CLOSED" {
 		return "issue #" + n + " is closed"
 	}
 	// shortcut: scans the 100 newest open PRs only; fine while attempts of one issue are recent.
-	out, err := sh(c.Repo, "gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "headRefName,url")
+	out, err := r.Sh(c.Repo, "gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "headRefName,url")
 	var prs []struct{ HeadRefName, URL string }
 	if err != nil || json.Unmarshal([]byte(out), &prs) != nil {
-		logEvent(map[string]any{"event": "handled-check", "err": "gh pr list failed", "out": tail(out, 300)})
+		r.Event(map[string]any{"event": "handled-check", "err": "gh pr list failed", "out": tail(out, 300)})
 		return ""
 	}
 	for _, p := range prs {
@@ -53,16 +55,15 @@ type prRef struct {
 
 // issuePRs maps each issue with an open sm PR to that PR. A gh error gives no PRs, so the list still shows.
 // shortcut: scans the 100 newest open PRs only, as handledElsewhere does; an older PR shows no tag.
-func issuePRs(repo string) map[int]prRef {
+func issuePRs(ctx context.Context, prof Profile, repo string) map[int]prRef {
 	prs := map[int]prRef{}
-	out, err := sh(repo, "gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,url")
+	out, err := shWithProfile(prof, ctx, repo, "gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,url")
 	var list []struct {
 		Number      int
 		HeadRefName string
 		URL         string
 	}
 	if err != nil || json.Unmarshal([]byte(out), &list) != nil {
-		logEvent(map[string]any{"event": "issue-prs", "err": "gh pr list failed", "out": tail(out, 300)})
 		return prs
 	}
 	for _, p := range list {
@@ -84,10 +85,10 @@ func issueBranchName(issue, attempt int) string {
 }
 
 // An empty worktreeRoot selects only a branch, for direct CLI runs.
-func nextIssueBranch(repo string, issue int, worktreeRoot string) (string, string, error) {
+func nextIssueBranch(ctx context.Context, p Profile, repo string, issue int, worktreeRoot string) (string, string, error) {
 	registered := map[string]bool{}
 	if worktreeRoot != "" {
-		out, err := sh(repo, "git", "worktree", "list", "--porcelain", "-z")
+		out, err := shWithProfile(p, ctx, repo, "git", "worktree", "list", "--porcelain", "-z")
 		if err != nil {
 			return "", "", fmt.Errorf("list worktrees: %w: %s", err, tail(out, 300))
 		}
@@ -112,7 +113,7 @@ func nextIssueBranch(repo string, issue int, worktreeRoot string) (string, strin
 				return "", "", fmt.Errorf("check worktree %s: %w", dir, err)
 			}
 		}
-		out, err := sh(repo, "git", "for-each-ref", "--format=%(refname)", "refs/heads/"+branch)
+		out, err := shWithProfile(p, ctx, repo, "git", "for-each-ref", "--format=%(refname)", "refs/heads/"+branch)
 		if err != nil {
 			return "", "", fmt.Errorf("check local branch %s: %w: %s", branch, err, tail(out, 300))
 		}
@@ -126,14 +127,14 @@ func nextIssueBranch(repo string, issue int, worktreeRoot string) (string, strin
 		if localTaken {
 			continue
 		}
-		out, err = sh(repo, "git", "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/"+branch, "refs/heads/"+branch+"/*")
+		out, err = shWithProfile(p, ctx, repo, "git", "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/"+branch, "refs/heads/"+branch+"/*")
 		if err == nil {
 			continue
 		}
 		if status, ok := err.(*exec.ExitError); !ok || status.ExitCode() != 2 {
 			return "", "", fmt.Errorf("check remote branch %s: %w: %s", branch, err, tail(out, 300))
 		}
-		out, err = sh(repo, "gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
+		out, err = shWithProfile(p, ctx, repo, "gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
 		if err != nil {
 			return "", "", fmt.Errorf("check PRs for %s: %w: %s", branch, err, tail(out, 300))
 		}
@@ -154,12 +155,13 @@ func nextIssueBranch(repo string, issue int, worktreeRoot string) (string, strin
 	}
 }
 
-func checkRunBranch(c *Ctx) error {
+func checkRunBranch(r *Run) error {
+	c := r.Ctx
 	match := issueBranchRe.FindStringSubmatch(c.Branch)
 	if match == nil || match[1] != strconv.Itoa(c.Issue) {
 		return fmt.Errorf("invalid run branch %q for issue %d", c.Branch, c.Issue)
 	}
-	out, err := sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
+	out, err := r.Sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return fmt.Errorf("read run branch: %w: %s", err, tail(out, 300))
 	}
@@ -264,8 +266,8 @@ func withRTK(allow string) string {
 }
 
 // baseBranch is the branch runs start from and publish rebases onto (SM_BASE, default origin/main).
-func baseBranch() string {
-	return settings.Base
+func baseBranch(p Profile) string {
+	return p.Base
 }
 
 // suggestAllow builds an allow list from what a state really used, plus a small floor.
@@ -343,28 +345,29 @@ func dependencies(body string) []int {
 
 // cleanupWorktree removes the run's worktree and its merged local branch after a merge.
 // The run lives inside the worktree, so the main checkout is found through the common git dir.
-func cleanupWorktree(c *Ctx) {
+func cleanupWorktree(r *Run) {
+	c := r.Ctx
 	if !c.Merged {
 		return
 	}
-	if err := checkRunBranch(c); err != nil {
-		logEvent(map[string]any{"event": "cleanup-error", "err": err.Error()})
+	if err := checkRunBranch(r); err != nil {
+		r.Event(map[string]any{"event": "cleanup-error", "err": err.Error()})
 		return
 	}
-	common, err := sh(c.Repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, err := r.Sh(c.Repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
 	repo, _ := filepath.Abs(c.Repo)
 	main := filepath.Dir(strings.TrimSpace(common))
 	if err != nil || main == repo {
-		logEvent(map[string]any{"event": "cleanup-skipped", "why": "not a linked worktree"})
+		r.Event(map[string]any{"event": "cleanup-skipped", "why": "not a linked worktree"})
 		return
 	}
-	if out, err := sh(main, "git", "worktree", "remove", repo); err != nil {
-		logEvent(map[string]any{"event": "cleanup-error", "out": tail(out, 300)})
+	if out, err := r.Sh(main, "git", "worktree", "remove", repo); err != nil {
+		r.Event(map[string]any{"event": "cleanup-error", "out": tail(out, 300)})
 		return
 	}
-	if out, err := sh(main, "git", "branch", "-D", "--", c.Branch); err != nil {
-		logEvent(map[string]any{"event": "cleanup-error", "out": tail(out, 300)})
+	if out, err := r.Sh(main, "git", "branch", "-D", "--", c.Branch); err != nil {
+		r.Event(map[string]any{"event": "cleanup-error", "out": tail(out, 300)})
 		return
 	}
-	logEvent(map[string]any{"event": "worktree-removed", "path": repo})
+	r.Event(map[string]any{"event": "worktree-removed", "path": repo})
 }

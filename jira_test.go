@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -132,17 +133,17 @@ esac
 	if err := p.Jira.validate(); err != nil {
 		t.Fatal(err)
 	}
-	got := reconcileJira(&Ctx{Repo: dir, Issue: 1})
+	got := reconcileJira(context.Background(), p, &Ctx{Repo: dir, Issue: 1})
 	if got.Status != "already aligned" || got.Actual != "In Progress" {
 		t.Fatalf("%+v", got)
 	}
 	t.Setenv("JIRA_API_TOKEN", "")
-	got = reconcileJira(&Ctx{Repo: dir, Issue: 1})
+	got = reconcileJira(context.Background(), p, &Ctx{Repo: dir, Issue: 1})
 	if got.Status != "skipped-unavailable" {
 		t.Fatalf("unavailable integration claimed success: %+v", got)
 	}
-	settings.Jira.Site = "https://different.atlassian.net"
-	got = reconcileJira(&Ctx{Repo: dir, Issue: 1})
+	p.Jira.Site = "https://different.atlassian.net"
+	got = reconcileJira(context.Background(), p, &Ctx{Repo: dir, Issue: 1})
 	if got.Status != "conflict" || !strings.Contains(got.Reason, "site") {
 		t.Fatalf("%+v", got)
 	}

@@ -11,39 +11,24 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 )
-
-// sandboxMode isolates every agent session: "bwrap" (bubblewrap, the Linux default) or
-// "podman" (the Windows default). SM_SANDBOX picks one explicitly. Inside, the agent has a full
-// shell; it sees the worktree, the toolchain and pi, but no home directory, no SSH agent and no
-// GitHub credentials, so only agent-sm itself can push, open PRs or edit issues.
-var sandboxMode = func() string {
-	if v := os.Getenv("SM_SANDBOX"); v != "" {
-		return v
-	}
-	if runtime.GOOS == "windows" {
-		return "podman"
-	}
-	return "bwrap"
-}()
-
-// sandboxOff runs pi directly on the host. Only tests set it, to drive fake agents.
-var sandboxOff bool
 
 const defaultSandboxImage = "agent-sm-pi"
 
 // sandboxed returns the command that runs `pi args` for one step. repo is the worktree, writable
 // only when the step edits; files is the directory holding the prompt files that args name.
-func sandboxed(ctx context.Context, repo, files string, writable bool, args []string) (*exec.Cmd, error) {
-	if sandboxOff {
+func sandboxed(ctx context.Context, cfg SandboxConfig, p Profile, repo, files string, writable bool, scratch ScratchMount, args []string) (*exec.Cmd, error) {
+	if cfg.Off {
 		cmd := process(ctx, repo, "pi", args...)
-		cmd.Env = cleanAgentEnv()
+		cmd.Env = cleanAgentEnv(p)
+		if !writable {
+			cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
+		}
 		return cmd, nil
 	}
-	switch sandboxMode {
+	switch cfg.Mode {
 	case "bwrap":
 		// The agent's /tmp and home live on disk: on tmpfs a downloaded JDK or a venv used RAM until the host ran out.
 		root := filepath.Join(scratchRoot(), "sandbox-tmp")
@@ -56,26 +41,29 @@ func sandboxed(ctx context.Context, repo, files string, writable bool, args []st
 			return nil, err
 		}
 		context.AfterFunc(ctx, func() { os.RemoveAll(tmp) }) // the caller cancels ctx once pi has exited
-		b, err := bwrapArgs(repo, files, tmp, writable)
+		b, err := bwrapArgs(p, repo, files, tmp, writable, scratch)
 		if err != nil {
 			os.RemoveAll(tmp)
 			return nil, err
 		}
 		cmd := process(ctx, repo, "bwrap", append(append(b, "--", "pi"), args...)...)
-		cmd.Env = sandboxEnv()
+		cmd.Env = sandboxEnv(p)
+		if !writable {
+			cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
+		}
 		return cmd, nil
 	case "podman":
-		if err := sandboxPreflight(); err != nil {
+		if err := sandboxPreflight(cfg); err != nil {
 			return nil, err
 		}
-		image := sandboxImage()
+		image := cfg.imageName()
 		name := "agent-sm-" + rand.Text()
-		p, err := podmanArgs(repo, files, writable, image, name, args)
+		pArgs, err := podmanArgs(p, repo, files, writable, scratch, image, name, args)
 		if err != nil {
 			return nil, err
 		}
-		cmd := process(ctx, repo, "podman", p...)
-		cmd.Env = sandboxEnv()
+		cmd := process(ctx, repo, "podman", pArgs...)
+		cmd.Env = sandboxEnv(p)
 		kill := cmd.Cancel
 		// Killing the podman client leaves the container running; remove it as well.
 		cmd.Cancel = func() error {
@@ -84,23 +72,16 @@ func sandboxed(ctx context.Context, repo, files string, writable bool, args []st
 		}
 		return cmd, nil
 	}
-	return nil, fmt.Errorf("SM_SANDBOX must be bwrap or podman, not %q", sandboxMode)
-}
-
-func sandboxImage() string {
-	if v := os.Getenv("SM_SANDBOX_IMAGE"); v != "" {
-		return v
-	}
-	return defaultSandboxImage
+	return nil, fmt.Errorf("SM_SANDBOX must be bwrap or podman, not %q", cfg.Mode)
 }
 
 // sandboxPreflight fails before any step runs when the podman sandbox cannot start: the podman
 // machine is down, or the image is not built. Runs without podman pass.
-func sandboxPreflight() error {
-	if sandboxOff || sandboxMode != "podman" {
+func sandboxPreflight(cfg SandboxConfig) error {
+	if cfg.Off || cfg.Mode != "podman" {
 		return nil
 	}
-	image := sandboxImage()
+	image := cfg.imageName()
 	// `podman image exists` exits 1 only when the image is absent; any other failure
 	// (for example the podman machine is stopped) must not be reported as a missing image.
 	if out, err := exec.Command("podman", "image", "exists", image).CombinedOutput(); err != nil {
@@ -137,9 +118,9 @@ var sandboxEnvAllow = map[string]bool{
 
 // sandboxEnv is the agent environment: only harmless host variables, with no API keys,
 // cloud credentials, GitHub tokens or SSH agent.
-func sandboxEnv() []string {
+func sandboxEnv(p Profile) []string {
 	var env []string
-	for _, e := range cleanAgentEnv() {
+	for _, e := range cleanAgentEnv(p) {
 		k, _, _ := strings.Cut(e, "=")
 		if sandboxEnvAllow[k] {
 			env = append(env, e)
@@ -178,7 +159,7 @@ func sweepSandboxTmp() {
 // so a compromised agent can read (but not rotate) the host's model credential. Planned
 // hardening is a per-job credential broker or short-lived scoped token instead of mounting the
 // host's auth.json directly; see README "Sandbox credentials".
-func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
+func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch ScratchMount) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -249,16 +230,30 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 	for _, f := range []string{"bin", "install", "auth.json", "settings.json", "models-store.json"} {
 		ro(filepath.Join(agentDir, f))
 	}
-	for _, d := range settings.AddDirs {
+	for _, d := range profile.AddDirs {
 		ro(d)
 	}
 	// Linked files are symlinks into the main checkout, which the empty home would otherwise hide.
-	for _, f := range linkNames(settings.Links) {
+	for _, f := range linkNames(profile.Links) {
 		if t, err := filepath.EvalSymlinks(filepath.Join(repo, f)); err == nil && !within(repo, t) {
 			ro(t)
 		}
 	}
 	ro(files)
+	if scratch.Host != "" {
+		guest := scratch.Guest
+		if guest == "" {
+			guest = scratch.Host
+		}
+		if scratch.ReadOnly {
+			args = append(args, "--ro-bind", scratch.Host, guest)
+		} else {
+			args = append(args, "--bind", scratch.Host, guest)
+		}
+	}
+	if scratch.ArtifactsHost != "" && scratch.ArtifactsGuest != "" {
+		args = append(args, "--ro-bind-try", scratch.ArtifactsHost, scratch.ArtifactsGuest)
+	}
 	if common, err := gitDir(repo, "--git-common-dir"); err == nil && !within(repo, common) {
 		ro(common) // a worktree's .git file points into the main checkout's .git
 	}
@@ -272,7 +267,7 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 
 // podmanArgs runs pi in the agent-sm-pi image with the worktree at /work and the prompt files at
 // /sm. Git there cannot follow the worktree's host path, so GIT_DIR points at the mounted .git.
-func podmanArgs(repo, files string, writable bool, image, name string, args []string) ([]string, error) {
+func podmanArgs(profile Profile, repo, files string, writable bool, scratch ScratchMount, image, name string, args []string) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -286,6 +281,25 @@ func podmanArgs(repo, files string, writable bool, image, name string, args []st
 		"-v", filepath.Join(home, ".pi", "agent", "auth.json") + ":/root/.pi/agent/auth.json:ro",
 		// The mounts belong to the host user, not the container's root.
 		"-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"}
+	if !writable {
+		p = append(p, "-e", "GIT_OPTIONAL_LOCKS=0")
+	}
+	if scratch.Host != "" {
+		guest := scratch.Guest
+		if guest == "" {
+			guest = "/scratch"
+		}
+		sMode := ""
+		if scratch.ReadOnly {
+			sMode = ":ro"
+		}
+		p = append(p, "-v", scratch.Host+":"+guest+sMode)
+	}
+	if scratch.ArtifactsHost != "" && scratch.ArtifactsGuest != "" {
+		if st, err := os.Stat(scratch.ArtifactsHost); err == nil && st.IsDir() {
+			p = append(p, "-v", scratch.ArtifactsHost+":"+scratch.ArtifactsGuest+":ro")
+		}
+	}
 	gd, gerr := gitDir(repo, "--git-dir")
 	common, cerr := gitDir(repo, "--git-common-dir")
 	if gerr == nil && cerr == nil {
@@ -298,7 +312,7 @@ func podmanArgs(repo, files string, writable bool, image, name string, args []st
 	}
 	// add_dirs read-only: under home at the same place in the container's home, so ~/x stays ~/x;
 	// anything else under /host (C:\x is /host/C/x).
-	for _, d := range settings.AddDirs {
+	for _, d := range profile.AddDirs {
 		v := filepath.VolumeName(d)
 		dst := path.Join("/host", filepath.ToSlash(strings.TrimSuffix(v, ":")), filepath.ToSlash(d[len(v):]))
 		if rel, err := filepath.Rel(home, d); err == nil && filepath.IsLocal(rel) {
@@ -308,7 +322,7 @@ func podmanArgs(repo, files string, writable bool, image, name string, args []st
 	}
 	// Linked files: the worktree's symlinks point at host paths the container cannot follow, and a
 	// hard link would let a writable step change the main checkout's copy, so mount each read-only.
-	for _, f := range linkNames(settings.Links) {
+	for _, f := range linkNames(profile.Links) {
 		if src := filepath.Join(repo, f); filepath.IsLocal(f) {
 			if st, err := os.Stat(src); err == nil && !st.IsDir() {
 				p = append(p, "-v", src+":/work/"+filepath.ToSlash(filepath.Clean(f))+":ro")
@@ -330,7 +344,7 @@ func podmanArgs(repo, files string, writable bool, image, name string, args []st
 }
 
 func gitDir(repo, flag string) (string, error) {
-	out, err := sh(repo, "git", "rev-parse", "--path-format=absolute", flag)
+	out, err := shWithProfile(Profile{}, context.Background(), repo, "git", "rev-parse", "--path-format=absolute", flag)
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse %s: %s", flag, strings.TrimSpace(out))
 	}

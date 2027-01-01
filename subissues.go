@@ -58,8 +58,11 @@ func pickSubIssues(parent int, subs []subIssue, isOpen func(int) bool) (run []in
 }
 
 // expand asks GitHub for an issue's sub-issues and applies pickSubIssues.
-func expand(repo string, n int) ([]int, []string) {
-	out, err := sh(repo, "gh", "api", fmt.Sprintf("repos/{owner}/{repo}/issues/%d/sub_issues?per_page=100", n), "--paginate", "--jq",
+func expand(ctx context.Context, p Profile, repo string, n int) ([]int, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := shWithProfile(p, ctx, repo, "gh", "api", fmt.Sprintf("repos/{owner}/{repo}/issues/%d/sub_issues?per_page=100", n), "--paginate", "--jq",
 		`[.[] | {number, state, body: (.body // ""), blocked: (.issue_dependencies_summary.blocked_by // 0), subs: (.sub_issues_summary.total // 0)}]`)
 	if err != nil {
 		detail, _, _ := strings.Cut(strings.TrimSpace(out), "\n\n")
@@ -72,9 +75,9 @@ func expand(repo string, n int) ([]int, []string) {
 	if err != nil {
 		return nil, []string{fmt.Sprintf("#%d not queued: cannot read its sub-issues: %v", n, err)}
 	}
-	if settings.Management.Mode == "service" {
+	if p.Management.Mode == "service" {
 		if len(subs) == 0 {
-			if err := managedDependencies(runCtx, repo, n); err != nil {
+			if err := managedDependencies(ctx, p, repo, n); err != nil {
 				return nil, []string{fmt.Sprintf("#%d not queued: %v", n, err)}
 			}
 		}
@@ -84,7 +87,7 @@ func expand(repo string, n int) ([]int, []string) {
 			if s.State != "open" {
 				continue
 			}
-			if err := managedDependencies(runCtx, repo, s.Number); err != nil {
+			if err := managedDependencies(ctx, p, repo, s.Number); err != nil {
 				notes = append(notes, fmt.Sprintf("#%d not queued: %v", s.Number, err))
 			} else {
 				filtered = append(filtered, s)
@@ -95,7 +98,7 @@ func expand(repo string, n int) ([]int, []string) {
 		}
 		subs = filtered
 		run, why := pickSubIssues(n, subs, func(d int) bool {
-			st, err := sh(repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state")
+			st, err := shWithProfile(p, ctx, repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state")
 			return err != nil || strings.TrimSpace(st) != "CLOSED"
 		})
 		return run, append(notes, why...)
@@ -103,13 +106,13 @@ func expand(repo string, n int) ([]int, []string) {
 	// All sub-issues closed: the work is done, so the issue is closed too.
 	// shortcut: not in service mode, where the manager owns tracker writes; add a managed operation there if it is needed.
 	if len(subs) > 0 && !slices.ContainsFunc(subs, func(s subIssue) bool { return s.State == "open" }) {
-		if out, err := sh(repo, "gh", "issue", "close", strconv.Itoa(n), "--reason", "completed", "--comment", "Closed by agent-sm: all sub-issues are closed."); err != nil {
+		if out, err := shWithProfile(p, ctx, repo, "gh", "issue", "close", strconv.Itoa(n), "--reason", "completed", "--comment", "Closed by agent-sm: all sub-issues are closed."); err != nil {
 			return nil, []string{fmt.Sprintf("#%d: all its sub-issues are closed, but closing it failed: %s", n, tail(strings.TrimSpace(out), 200))}
 		}
 		return nil, []string{fmt.Sprintf("#%d closed: all its sub-issues are closed", n)}
 	}
 	return pickSubIssues(n, subs, func(d int) bool {
-		st, err := sh(repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state")
+		st, err := shWithProfile(p, ctx, repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state")
 		return err != nil || strings.TrimSpace(st) != "CLOSED"
 	})
 }
@@ -134,8 +137,8 @@ func decodeGitHubPages[T any](out string) ([]T, error) {
 	return values, nil
 }
 
-func githubDependencies(repo string, n int) error {
-	out, err := sh(repo, "gh", "api", fmt.Sprintf("repos/{owner}/{repo}/issues/%d/dependencies/blocked_by?per_page=100", n), "--paginate")
+func githubDependencies(ctx context.Context, p Profile, repo string, n int) error {
+	out, err := shWithProfile(p, ctx, repo, "gh", "api", fmt.Sprintf("repos/{owner}/{repo}/issues/%d/dependencies/blocked_by?per_page=100", n), "--paginate")
 	if err != nil {
 		return fmt.Errorf("cannot read GitHub blockers: %w: %s", err, tail(out, 300))
 	}
@@ -154,8 +157,8 @@ func githubDependencies(repo string, n int) error {
 	return nil
 }
 
-func managedDependencies(ctx context.Context, repo string, n int) error {
-	m, err := newManager(ctx, repo, settings)
+func managedDependencies(ctx context.Context, p Profile, repo string, n int) error {
+	m, err := newManager(ctx, repo, p)
 	if err != nil {
 		return err
 	}
