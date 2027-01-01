@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -83,10 +84,11 @@ const (
 	Invalid    // agent output missing or off-schema
 	Timeout    // agent session killed at SM_TIMEOUT
 	OverBudget // agent session stopped by its budget (SM_BUDGET, or what is left of SM_RUN_BUDGET)
+	Cancelled  // run stopped by SIGINT or SIGTERM
 	numOuts
 )
 
-var outNames = [numOuts]string{"ok", "blocked", "pass", "fail", "direct", "more", "split", "escalate", "invalid", "timeout", "over-budget"}
+var outNames = [numOuts]string{"ok", "blocked", "pass", "fail", "direct", "more", "split", "escalate", "invalid", "timeout", "over-budget", "cancelled"}
 
 func (o Out) String() string { return outNames[o] }
 
@@ -145,28 +147,28 @@ var steps [numSteps]Step
 func init() { // not a composite literal at package level: the step functions refer back to steps
 	steps = [numSteps]Step{
 		Prepare: {Name: "prepare", Run: prepare, Outs: []Out{Ok, Blocked, Fail}},
-		Plan: {Name: "plan", Run: plan, Outs: []Out{Ok, Direct, Blocked, Split, Invalid, Timeout, OverBudget},
+		Plan: {Name: "plan", Run: plan, Outs: []Out{Ok, Direct, Blocked, Split, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "planner", Model: piDecisionModel,
-			Schema: `{"type":"object","properties":{"status":{"enum":["plan","blocked"]},"objective":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"points_derived":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"}},"verification":{"type":"string"},"needs_investigation":{"type":"boolean"},"fits_one_pr":{"type":"boolean"},"units":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}}},"required":["id","title","points"],"additionalProperties":false}}},"required":["status","objective","points","points_derived","files","verification","needs_investigation","fits_one_pr","units"],"additionalProperties":false}`},
-		Investigate: {Name: "investigate", Run: investigate, Outs: []Out{Ok, More, Blocked, Invalid, Timeout, OverBudget},
+			Schema: `{"type":"object","properties":{"status":{"enum":["plan","blocked"]},"objective":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"points_derived":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"},"minItems":1},"verification":{"type":"string"},"needs_investigation":{"type":"boolean"},"fits_one_pr":{"type":"boolean"},"units":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}}},"required":["id","title","points"],"additionalProperties":false},"maxItems":12}},"required":["status","objective","points","points_derived","files","verification","needs_investigation","fits_one_pr","units"],"additionalProperties":false}`},
+		Investigate: {Name: "investigate", Run: investigate, Outs: []Out{Ok, More, Blocked, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "investigator", Model: "anthropic/claude-sonnet-5-5", // deepseek-v4.1-flash gave invalid JSON (run #612)
 			Schema: `{"type":"object","properties":{"status":{"enum":["evidence","blocked"]},"evidence":{"type":"string"},"handoff":{"type":"string"}},"required":["status","evidence"],"additionalProperties":false}`},
-		Execute: {Name: "execute", Run: execute, Outs: []Out{Ok, Blocked, Fail, Invalid, Timeout, OverBudget},
+		Execute: {Name: "execute", Run: execute, Outs: []Out{Ok, Blocked, Fail, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "executor", Model: piWorkModel,
 			Schema: `{"type":"object","properties":{"status":{"enum":["done","partial","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}`,
 			Edit:   true},
 		Check: {Name: "check", Run: check, Outs: []Out{Pass, Fail}},
-		Review: {Name: "review", Run: review, Outs: []Out{Pass, Fail, Split, Escalate, Invalid, Timeout, OverBudget},
+		Review: {Name: "review", Run: review, Outs: []Out{Pass, Fail, Split, Escalate, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "reviewer", Model: piDecisionModel,
 			Schema: `{"type":"object","properties":{"verdict":{"enum":["PASS","REVISE","SPLIT","ESCALATE"]},"reasons":{"type":"array","items":{"type":"string"}},"remaining":{"type":"array","items":{"type":"string"}}},"required":["verdict","reasons"],"additionalProperties":false}`},
-		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail}},
-		Summarize: {Name: "summarize", Outs: []Out{Ok, Invalid, Timeout, OverBudget},
+		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled}},
+		Summarize: {Name: "summarize", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "summarizer", Model: piWorkModel,
 			Schema: `{"type":"object","properties":{"body":{"type":"string"}},"required":["body"],"additionalProperties":false}`},
-		Diagnose: {Name: "diagnose", Outs: []Out{Ok, Invalid, Timeout, OverBudget},
+		Diagnose: {Name: "diagnose", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "auditor", Model: piDecisionModel,
 			Schema: `{"type":"object","properties":{"cause":{"type":"string"},"fix":{"type":"string"},"kind":{"enum":["bug","follow-up"]},"title":{"type":"string"},"body":{"type":"string"}},"required":["cause","fix","kind","title","body"],"additionalProperties":false}`},
-		Resolve: {Name: "resolve", Outs: []Out{Ok, Blocked, Invalid, Timeout, OverBudget},
+		Resolve: {Name: "resolve", Outs: []Out{Ok, Blocked, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "resolver", Model: piWorkModel, // merging two edits of one file is a small text job
 			Schema: `{"type":"object","properties":{"status":{"enum":["resolved","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}`,
 			Edit:   true},
@@ -181,9 +183,10 @@ func init() { // not a composite literal at package level: the step functions re
 }
 
 const (
-	maxExecute = 3 // execute runs before giving up
-	maxInvalid = 2 // runs of one state before invalid output becomes errored
-	maxPlan    = 2 // plan runs: the first, and one re-plan after a blocked execute
+	maxExecute = 3  // execute runs before giving up
+	maxInvalid = 2  // runs of one state before invalid output becomes errored
+	maxPlan    = 2  // plan runs: the first, and one re-plan after a blocked execute
+	maxUnits   = 12 // hard cap on investigation units per plan (prompts/planner.md)
 )
 
 type Next struct {
@@ -207,6 +210,9 @@ func next(s State, o Out, visits [numStates]int) Next {
 			return goTo(s)
 		}
 		return done(Errored)
+	}
+	if o == Cancelled {
+		return done(Stopped)
 	}
 	if o == Timeout || o == OverBudget { // never rerun: the same session would spend the same again
 		return done(GaveUp)
@@ -353,6 +359,19 @@ func sh(dir, name string, args ...string) (string, error) {
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
 	return buf.String(), err
+}
+
+// gitOutput runs git with stdout separated from stderr, so warnings never pollute -z path lists.
+func gitOutput(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil {
+		return stdout.String() + stderr.String(), err
+	}
+	return stdout.String(), nil
 }
 
 func tail(s string, n int) string {
@@ -602,19 +621,49 @@ func dispatch(c *Ctx, role, extra string) string {
 		role, project, c.Issue, c.Scratch, extra, notes, issueText(c)+c.Comments)
 }
 
-func plan(c *Ctx) Out {
-	var r struct {
-		Status             string
-		Objective          string
-		Points             []string
-		PointsDerived      bool `json:"points_derived"`
-		Files              []string
-		Verification       string
-		NeedsInvestigation bool `json:"needs_investigation"`
-		FitsOnePR          bool `json:"fits_one_pr"`
-		Units              []Unit
-		IssuePlan          *WorkPlan `json:"issue_plan"`
+type planResult struct {
+	Status             string
+	Objective          string
+	Points             []string
+	PointsDerived      bool `json:"points_derived"`
+	Files              []string
+	Verification       string
+	NeedsInvestigation bool `json:"needs_investigation"`
+	FitsOnePR          bool `json:"fits_one_pr"`
+	Units              []Unit
+	IssuePlan          *WorkPlan `json:"issue_plan"`
+}
+
+// validatePlanResult rejects a planner answer that could silently weaken the pipeline:
+// no file scope, duplicate/empty unit ids, too many units, or an invalid issue proposal.
+func validatePlanResult(r *planResult) error {
+	if len(r.Files) == 0 {
+		return fmt.Errorf("files must list at least one file")
 	}
+	if len(r.Units) > maxUnits {
+		return fmt.Errorf("plan has %d units, over the %d-unit limit", len(r.Units), maxUnits)
+	}
+	seen := map[string]bool{}
+	for _, u := range r.Units {
+		id := strings.TrimSpace(u.ID)
+		if id == "" {
+			return fmt.Errorf("unit id must not be empty")
+		}
+		if seen[id] {
+			return fmt.Errorf("duplicate unit id %q", id)
+		}
+		seen[id] = true
+	}
+	if r.IssuePlan != nil && len(r.IssuePlan.Items) > 0 {
+		if err := r.IssuePlan.validate(); err != nil {
+			return fmt.Errorf("issue_plan: %w", err)
+		}
+	}
+	return nil
+}
+
+func plan(c *Ctx) Out {
+	var r planResult
 	extra := ""
 	if c.Rounds > 0 {
 		extra = " Re-plan: the executor stopped as blocked, and its work is in the working tree. Fix the task so it can finish " +
@@ -623,21 +672,25 @@ func plan(c *Ctx) Out {
 	if o := agent(c, Plan, dispatch(c, steps[Plan].Role, extra), &r); o != Ok {
 		return o
 	}
-	if c.Rounds > 0 {
-		c.UnitIdx, c.BlockedUnits = 0, 0
-		c.Feedback = "your last session stopped as blocked and the task was re-planned. Its report:\n" + c.Summary
-	}
-	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = r.Objective, r.Points, r.PointsDerived, r.Files, r.Verification, r.Units
 	if r.IssuePlan != nil && len(r.IssuePlan.Items) == 0 { // an empty proposal means none: the planner's optional output must not fail the run
 		r.IssuePlan = nil
 	}
-	if r.IssuePlan != nil {
-		if err := r.IssuePlan.validate(); err != nil {
-			logEvent(map[string]any{"event": "invalid-issue-plan", "err": err.Error()})
-			return Invalid
+	if err := validatePlanResult(&r); err != nil {
+		c.rejected = err.Error()
+		event := "invalid-plan"
+		if strings.HasPrefix(err.Error(), "issue_plan:") {
+			event = "invalid-issue-plan"
 		}
-		c.Proposal = r.IssuePlan
+		logEvent(map[string]any{"event": event, "err": err.Error()})
+		return Invalid
 	}
+	if c.Rounds > 0 { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
+		c.UnitIdx, c.BlockedUnits = 0, 0
+		c.Feedback = "your last session stopped as blocked and the task was re-planned. Its report:\n" + c.Summary
+		c.Evidence, c.Handoff, c.LastRevise = "", "", ""
+	}
+	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = r.Objective, r.Points, r.PointsDerived, r.Files, r.Verification, r.Units
+	c.Proposal = r.IssuePlan
 	switch {
 	case r.Status == "blocked":
 		return Blocked
@@ -661,6 +714,10 @@ func investigate(c *Ctx) Out {
 	}
 	u := Unit{ID: "all", Title: c.Objective, Points: c.Points}
 	if len(c.Units) > 0 {
+		if c.UnitIdx < 0 || c.UnitIdx >= len(c.Units) {
+			logEvent(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
+			return Blocked
+		}
 		u = c.Units[c.UnitIdx]
 	}
 	extra := fmt.Sprintf(" Unit %d of %d: %s (%s). Your points: %s. Objective: %s. This unit must fit about 30 minutes: stop when its points are answered; "+
@@ -809,39 +866,112 @@ func reviewDiff(diff, stat string) string {
 		"Read every file's diff yourself with `git diff --cached -- <path>` before you judge.", len(diff), maxDiff, stat)
 }
 
+// worktreePaths lists every tracked, staged or untracked path that differs from HEAD.
+func worktreePaths(c *Ctx) (map[string]bool, error) {
+	paths := map[string]bool{}
+	for _, args := range [][]string{
+		{"diff", "--name-only", "-z"},
+		{"diff", "--cached", "--name-only", "-z"},
+		{"ls-files", "--others", "--exclude-standard", "-z"},
+	} {
+		out, err := gitOutput(c.Repo, args...)
+		if err != nil {
+			return paths, fmt.Errorf("git %s: %s", strings.Join(args, " "), tail(out, 200))
+		}
+		for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
+			if p != "" {
+				paths[p] = true
+			}
+		}
+	}
+	return paths, nil
+}
+
+// restorePaths reverts tracked paths to the index and removes untracked paths.
+func restorePaths(c *Ctx, paths []string) error {
+	for _, p := range paths {
+		if _, err := sh(c.Repo, "git", "ls-files", "--error-unmatch", "--", p); err == nil {
+			if out, err := sh(c.Repo, "git", "checkout", "--", p); err != nil {
+				return fmt.Errorf("%s: %s", p, tail(out, 200))
+			}
+			continue
+		}
+		if err := os.Remove(filepath.Join(c.Repo, filepath.FromSlash(p))); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("%s: %v", p, err)
+		}
+	}
+	return nil
+}
+
 func check(c *Ctx) Out {
+	// Fail closed: an empty file list must never disable the scope gate.
+	if len(c.Files) == 0 {
+		c.Feedback = "the plan lists no files: refusing to check an unscoped diff"
+		return Fail
+	}
 	// Formatting needs no judgment: fix it here instead of failing the format check and
 	// spending an execute round. SM_FMT overrides; with SM_CHECKS set and no SM_FMT, nothing runs.
 	fmtCmd := settings.Format
 	if fmtCmd != "" {
+		before, _ := worktreePaths(c)
 		if out, err := checkCommand(c.Repo, fmtCmd, "SM_SCRATCH="+c.Scratch); err != nil {
 			c.Feedback = "formatter failed: " + fmtCmd + "\n" + tail(out, 4000)
 			return Fail
+		}
+		// The formatter can touch files outside the task's list. That is not the executor's
+		// doing and must not loop execute: revert those edits and report them distinctly.
+		after, _ := worktreePaths(c)
+		var outside []string
+		for p := range after {
+			if !before[p] && !inScope(p, c.Files) {
+				outside = append(outside, p)
+			}
+		}
+		if len(outside) > 0 {
+			sort.Strings(outside)
+			if err := restorePaths(c, outside); err != nil {
+				c.Feedback = "formatter changed files outside the task's list (" + strings.Join(outside, ", ") + ") and could not revert them: " + err.Error()
+				return Fail
+			}
+			msg := "formatter changed files outside the task's list and they were reverted: " + strings.Join(outside, ", ")
+			logEvent(map[string]any{"event": "formatter-out-of-scope", "files": outside})
+			c.Feedback = msg
 		}
 	}
 	if out, err := sh(c.Repo, "git", "add", "-A"); err != nil {
 		c.Feedback = "git add failed: " + out
 		return Fail
 	}
-	if len(c.Files) > 0 { // the scope gate: a diff outside the planned files never reaches review
-		names, err := sh(c.Repo, "git", "diff", "--cached", "--name-only", "-z")
-		if err != nil {
-			c.Feedback = "cannot read staged paths: " + tail(names, 500)
-			return Fail
+	// The scope gate: a diff outside the planned files never reaches review. --no-renames
+	// reports a rename as a delete plus an add, so both the old and new path are checked.
+	names, err := gitOutput(c.Repo, "diff", "--cached", "--name-status", "--no-renames", "-z")
+	if err != nil {
+		c.Feedback = "cannot read staged paths: " + tail(names, 500)
+		return Fail
+	}
+	var bad []string
+	fields := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+	for i := 0; i < len(fields); {
+		status := fields[i]
+		i++
+		if status == "" {
+			continue
 		}
-		var bad []string
-		for _, n := range strings.Split(strings.TrimSuffix(names, "\x00"), "\x00") {
-			if n == "" {
-				continue
+		count := 1
+		if status[0] == 'R' || status[0] == 'C' { // kept for safety; --no-renames prevents these
+			count = 2
+		}
+		for j := 0; j < count && i < len(fields); j++ {
+			p := fields[i]
+			i++
+			if p != "" && !inScope(p, c.Files) {
+				bad = append(bad, p)
 			}
-			if !inScope(n, c.Files) {
-				bad = append(bad, n)
-			}
 		}
-		if len(bad) > 0 {
-			c.Feedback = "files outside the task's list (" + strings.Join(c.Files, ", ") + "): " + strings.Join(bad, ", ") + ". Revert them."
-			return Fail
-		}
+	}
+	if len(bad) > 0 {
+		c.Feedback = "files outside the task's list (" + strings.Join(c.Files, ", ") + "): " + strings.Join(bad, ", ") + ". Revert them."
+		return Fail
 	}
 	candidate, err := sh(c.Repo, "git", "write-tree")
 	if err != nil {
@@ -888,22 +1018,35 @@ func review(c *Ctx) Out {
 	if o := agent(c, Review, dispatch(c, steps[Review].Role, extra), &r); o != Ok {
 		return o
 	}
-	c.Verdict = strings.Join(r.Reasons, "; ")
-	switch r.Verdict {
+	return applyReviewResult(c, r.Verdict, r.Reasons, r.Remaining)
+}
+
+// applyReviewResult applies a reviewer verdict to Ctx and returns the step's outcome.
+func applyReviewResult(c *Ctx, verdict string, reasons, remaining []string) Out {
+	c.Verdict = strings.Join(reasons, "; ")
+	switch verdict {
 	case "PASS":
-		// The reviewer's list wins either way: open items after a "done" get a follow-up, and a "partial" with nothing listed gets none.
-		c.Partial = len(r.Remaining) > 0
+		// An executor "partial" must never be silently cleared: a PASS with no remaining list
+		// fails validation, preserving Partial so the retry must list what is still open.
+		if c.Partial && len(remaining) == 0 {
+			c.rejected = "executor reported partial work: PASS must list the remaining work in remaining"
+			logEvent(map[string]any{"event": "invalid-result", "err": c.rejected})
+			return Invalid
+		}
+		// Otherwise the reviewer's list wins: open items after a "done" get a follow-up.
+		c.Partial = len(remaining) > 0
 		if c.Partial {
-			c.Feedback = "- " + strings.Join(r.Remaining, "\n- ")
+			c.Feedback = "- " + strings.Join(remaining, "\n- ")
 		}
 		return Pass
 	case "SPLIT":
+		c.Feedback = "review (SPLIT):\n- " + strings.Join(reasons, "\n- ")
 		return Split
 	case "ESCALATE":
 		return Escalate
 	}
-	c.Feedback = "review (REVISE):\n- " + strings.Join(r.Reasons, "\n- ")
-	c.LastRevise = "- " + strings.Join(r.Reasons, "\n- ")
+	c.Feedback = "review (REVISE):\n- " + strings.Join(reasons, "\n- ")
+	c.LastRevise = "- " + strings.Join(reasons, "\n- ")
 	return Fail
 }
 
@@ -958,13 +1101,18 @@ func resume(c *Ctx, from string) (State, error) {
 	return 0, fmt.Errorf("--from must be one of: %s", strings.Join(stateNames()[Plan:], ", "))
 }
 
+// budgetExhausted reports whether the run's SM_RUN_BUDGET is spent or its usage is unknown.
+func budgetExhausted(c *Ctx) bool {
+	return c.RunBudget > 0 && (c.Cost >= c.RunBudget || c.CostUnknown > 0)
+}
+
 func run(c *Ctx, s State) Exit {
 	var visits [numStates]int
 	for {
 		if runCtx.Err() != nil {
 			return Stopped
 		}
-		if c.RunBudget > 0 && (c.Cost >= c.RunBudget || c.CostUnknown > 0) {
+		if budgetExhausted(c) {
 			logEvent(map[string]any{"event": "run-budget-reached", "before": s.String(),
 				"usage": c.Cost, "limit": c.RunBudget, "usage_unit": settings.unit(), "usage_unknown": c.CostUnknown > 0})
 			return GaveUp

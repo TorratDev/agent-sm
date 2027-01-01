@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +49,9 @@ func publish(c *Ctx) Out {
 	if c.Level == levelNone {
 		return Ok
 	}
+	if runCtx.Err() != nil {
+		return Cancelled
+	}
 	if err := checkRunBranch(c); err != nil {
 		logEvent(map[string]any{"event": "publish-error", "err": err.Error()})
 		return Fail
@@ -82,6 +87,9 @@ func publish(c *Ctx) Out {
 	before, _ := git(c, "rev-parse", "HEAD")
 	if _, ok := git(c, "rebase", base); !ok && !resolveConflicts(c) {
 		git(c, "rebase", "--abort")
+		if runCtx.Err() != nil {
+			return Cancelled
+		}
 		return Fail
 	}
 	if after, _ := git(c, "rev-parse", "HEAD"); after != before {
@@ -157,13 +165,55 @@ func publish(c *Ctx) Out {
 	return Ok
 }
 
+// conflictMarkerExpr matches every git conflict marker, including the diff3 ancestor marker.
+const conflictMarkerExpr = `^(<<<<<<<|=======|\|\|\|\|\|\|\||>>>>>>>)( |\r?$)`
+
+type fileState struct {
+	exists bool
+	sum    [32]byte
+}
+
+// worktreeSnapshot records the change state and content hash of every dirty path.
+func worktreeSnapshot(c *Ctx) (map[string]fileState, error) {
+	paths, err := worktreePaths(c)
+	if err != nil {
+		return nil, err
+	}
+	states := map[string]fileState{}
+	for p := range paths {
+		b, err := os.ReadFile(filepath.Join(c.Repo, filepath.FromSlash(p)))
+		if err != nil {
+			states[p] = fileState{}
+			continue
+		}
+		states[p] = fileState{exists: true, sum: sha256.Sum256(b)}
+	}
+	return states, nil
+}
+
 // resolveConflicts hands a stopped rebase's conflicts to the resolve agent, stages its
 // edits and continues, until the rebase ends. false leaves the rebase for the caller to abort.
 // The caller reruns the checks on the result, so a bad merge still fails publish.
 func resolveConflicts(c *Ctx) bool {
 	for range 3 { // one conflict stop per rebased commit; publish rebases one or a few
-		files, _ := git(c, "diff", "--name-only", "--diff-filter=U")
+		if budgetExhausted(c) {
+			logEvent(map[string]any{"event": "publish-error", "err": "rebase conflict not resolved: run budget reached",
+				"usage": c.Cost, "limit": c.RunBudget, "usage_unit": settings.unit(), "usage_unknown": c.CostUnknown > 0})
+			return false
+		}
+		files, _ := gitOutput(c.Repo, "diff", "--name-only", "--diff-filter=U")
+		files = strings.TrimSpace(strings.ReplaceAll(files, "\r\n", "\n"))
 		if files == "" { // the rebase stopped for something other than a conflict
+			return false
+		}
+		list := strings.Split(files, "\n")
+		allowed := map[string]bool{}
+		for _, f := range list {
+			allowed[f] = true
+		}
+		before, err := worktreeSnapshot(c)
+		if err != nil {
+			logEvent(map[string]any{"event": "publish-error", "err": "cannot read worktree before resolving conflicts: " + err.Error()})
 			return false
 		}
 		stopped, _ := git(c, "log", "-1", "--format=%h %s", "REBASE_HEAD")
@@ -173,9 +223,35 @@ func resolveConflicts(c *Ctx) bool {
 			logEvent(map[string]any{"event": "publish-error", "err": "rebase conflict not resolved", "files": files, "summary": r.Summary})
 			return false
 		}
-		list := strings.Split(files, "\n")
-		// sh, not git: grep exits 1 when no marker is left, which is the good case
-		if left, _ := sh(c.Repo, "git", append([]string{"grep", "-l", "-E", "^(<<<<<<<|>>>>>>>)( |$)", "--"}, list...)...); strings.TrimSpace(left) != "" {
+		after, err := worktreeSnapshot(c)
+		if err != nil {
+			logEvent(map[string]any{"event": "publish-error", "err": "cannot read worktree after resolving conflicts: " + err.Error()})
+			return false
+		}
+		var outside []string
+		for p, bst := range before {
+			if allowed[p] {
+				continue
+			}
+			if ast, ok := after[p]; !ok || ast != bst {
+				outside = append(outside, p)
+			}
+		}
+		for p := range after {
+			if allowed[p] {
+				continue
+			}
+			if _, ok := before[p]; !ok {
+				outside = append(outside, p)
+			}
+		}
+		if len(outside) > 0 {
+			sort.Strings(outside)
+			logEvent(map[string]any{"event": "publish-error", "err": "resolver edited files outside the conflicted files", "files": outside})
+			return false
+		}
+		// grep exits 1 when no marker is left, which is the good case
+		if left, _ := gitOutput(c.Repo, append([]string{"grep", "-l", "-E", conflictMarkerExpr, "--"}, list...)...); strings.TrimSpace(left) != "" {
 			logEvent(map[string]any{"event": "publish-error", "err": "conflict markers left", "files": left})
 			return false
 		}
@@ -196,7 +272,7 @@ func followUpReason(c *Ctx, exit Exit) string {
 	case exit == SplitExit:
 		return "work does not fit one PR"
 	case exit == GaveUp && c.Rounds >= maxExecute:
-		return fmt.Sprintf("%d REVISE rounds without a PASS", maxExecute)
+		return fmt.Sprintf("%d execute rounds without a PASS", c.Rounds)
 	case exit == Ready && c.Partial: // the PR closes the issue, so the rest needs its own
 		return "the PR delivers part of the work"
 	}
@@ -207,6 +283,11 @@ func followUpReason(c *Ctx, exit Exit) string {
 // The raw notes stand in when that session fails, so a follow-up is never lost to it.
 func followUpBody(c *Ctx, reason string) string {
 	raw := fmt.Sprintf("## Done so far\n%s\n\n## Remaining work\n%s", c.Summary, c.Feedback+c.Evidence)
+	if budgetExhausted(c) {
+		logEvent(map[string]any{"event": "run-budget-reached", "before": "summarize",
+			"usage": c.Cost, "limit": c.RunBudget, "usage_unit": settings.unit(), "usage_unknown": c.CostUnknown > 0})
+		return tail(raw, 60000)
+	}
 	var r struct{ Body string }
 	prompt := fmt.Sprintf("Issue #%d: %s\nReason for the follow-up: %s\n\n%s", c.Issue, c.Title, reason, tail(raw, 60000))
 	if agent(c, Summarize, prompt, &r) != Ok || strings.TrimSpace(r.Body) == "" {

@@ -74,6 +74,31 @@ func TestPiAgentReadsResultAndCost(t *testing.T) {
 	}
 }
 
+func TestPiAgentWithOutOfRangeUnitIndex(t *testing.T) {
+	dir, scratch := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
+	cost := 0.1
+	t.Setenv("SM_TEST_STDOUT", piOutput(t, `{"status":"evidence","evidence":"found"}`, &cost))
+	useProfile(t, defaultProfile("pi"))
+	oldEvents := eventsPath
+	eventsPath = filepath.Join(scratch, "events.jsonl")
+	t.Cleanup(func() { eventsPath = oldEvents })
+	c := &Ctx{Repo: dir, Scratch: scratch, Issue: 1, Units: []Unit{{ID: "only"}}, UnitIdx: 4}
+	var r struct {
+		Status   string
+		Evidence string
+	}
+	if got := agent(c, Investigate, "investigate", &r); got != Ok || r.Evidence != "found" {
+		t.Fatalf("out-of-range unit index: agent = %v, r=%+v", got, r)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "stats.jsonl"))
+	if err != nil || !strings.Contains(string(b), `"unit":""`) {
+		t.Fatalf("stats did not leave the unit empty: %s %v", b, err)
+	}
+}
+
 func TestPiModelCatalogCoversEveryProvider(t *testing.T) {
 	seen := map[string]bool{}
 	for _, m := range piModels {

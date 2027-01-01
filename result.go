@@ -13,6 +13,8 @@ type resultSchema struct {
 	Required             []string                `json:"required"`
 	Enum                 []string                `json:"enum"`
 	Items                *resultSchema           `json:"items"`
+	MinItems             int                     `json:"minItems"`
+	MaxItems             int                     `json:"maxItems"`
 	AdditionalProperties *bool                   `json:"additionalProperties"`
 }
 
@@ -128,6 +130,12 @@ func (s resultSchema) check(v any) error {
 		a, ok := v.([]any)
 		if !ok || s.Items == nil {
 			return fmt.Errorf("expected array with item schema")
+		}
+		if s.MinItems > 0 && len(a) < s.MinItems {
+			return fmt.Errorf("expected at least %d items", s.MinItems)
+		}
+		if s.MaxItems > 0 && len(a) > s.MaxItems {
+			return fmt.Errorf("expected at most %d items", s.MaxItems)
 		}
 		for _, item := range a {
 			if err := s.Items.check(item); err != nil {
