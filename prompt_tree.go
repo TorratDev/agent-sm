@@ -13,11 +13,11 @@ const PromptManifestVersion = 1
 
 // PromptManifest is the frozen per-run prompt manifest written to <scratch>/manifest.json.
 type PromptManifest struct {
-	Version      int               `json:"version"`
-	PromptTree   map[string]string `json:"prompt_tree"` // state name -> sha256 of compiled static prompt tree
-	Profile      string            `json:"profile"`     // sha256 of canonical profile JSON
-	Models       map[string]string `json:"models"`      // state name -> resolved model
-	Schemas      map[string]string `json:"schemas"`     // state name -> result JSON schema
+	Version           int               `json:"version"`
+	PromptTree        map[string]string `json:"prompt_tree"`                   // state name -> sha256 of compiled static prompt tree
+	Profile           string            `json:"profile"`                       // sha256 of canonical profile JSON
+	Models            map[string]string `json:"models"`                        // state name -> resolved model
+	Schemas           map[string]string `json:"schemas"`                       // state name -> result JSON schema
 	Notes             string            `json:"notes"`                         // sha256 of frozen notes dir content; "" when none
 	FieldGuideDigest  string            `json:"field_guide_digest,omitempty"`  // sha256:<hex> of host init.md bytes; "" when unconfigured
 	FieldGuideMount   string            `json:"field_guide_mount,omitempty"`   // "/field-guide/init.md" when configured
@@ -49,7 +49,7 @@ func (m *PromptManifest) freeze() error {
 	return nil
 }
 
-// writePromptManifest atomically writes m to <dir>/manifest.json via a temp file and rename.
+// writePromptManifest atomically writes m to <dir>/manifest.json with private file permissions.
 func writePromptManifest(dir string, m *PromptManifest) error {
 	if dir == "" {
 		return fmt.Errorf("manifest directory is empty")
@@ -57,38 +57,7 @@ func writePromptManifest(dir string, m *PromptManifest) error {
 	if err := os.MkdirAll(dir, privateDirMode); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	tmp, err := os.CreateTemp(dir, "manifest-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(privateFileMode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, filepath.Join(dir, "manifest.json")); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return writeJSONAtomic(filepath.Join(dir, "manifest.json"), m, true)
 }
 
 // loadPromptManifest reads and verifies <dir>/manifest.json.
@@ -167,6 +136,55 @@ func buildPromptManifest(p Profile, st *StepTable, notes map[string]string, note
 		m.Models[step.Name] = stepModel(p, step)
 		m.Schemas[step.Name] = step.Schema
 	}
+	reviewStep := steps[Review]
+	if st != nil {
+		reviewStep = st[Review]
+	}
+	for _, rev := range p.Review.Reviewers {
+		model := rev.Model
+		if model == "" {
+			model = stepModel(p, reviewStep)
+		}
+		m.Models["review/reviewer:"+rev.Name] = model
+		lensKey := "review/lens:" + rev.Lens
+		if rev.Lens != "" && m.PromptTree[lensKey] == "" {
+			lensStep := reviewStep
+			lensStep.Role = "reviewer"
+			if lensStep.Schema == "" {
+				lensStep.Schema = reviewSchema
+			}
+			tree, err := compilePrompt(PromptInput{
+				State:   Review,
+				Step:    lensStep,
+				Profile: p,
+				Role:    "reviewer",
+				Lens:    rev.Lens,
+				Notes:   notesForRole(notes, "reviewer"),
+			})
+			if err != nil {
+				return nil, fmt.Errorf("compile manifest for %s: %w", lensKey, err)
+			}
+			m.PromptTree[lensKey] = sha256Hex([]byte(tree.System + "\x00" + tree.User))
+		}
+	}
+	if p.Review.ReconcileModel != "" {
+		recStep := reviewStep
+		recStep.Role = "reviewer-reconcile"
+		recStep.Schema = reconcileSchema
+		tree, err := compilePrompt(PromptInput{
+			State:   Review,
+			Step:    recStep,
+			Profile: p,
+			Role:    "reviewer-reconcile",
+			Notes:   notesForRole(notes, "reviewer-reconcile"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compile manifest for reviewer-reconcile: %w", err)
+		}
+		m.PromptTree["reviewer-reconcile"] = sha256Hex([]byte(tree.System + "\x00" + tree.User))
+		m.Models["reviewer-reconcile"] = p.Review.ReconcileModel
+		m.Schemas["reviewer-reconcile"] = reconcileSchema
+	}
 	if err := m.freeze(); err != nil {
 		return nil, err
 	}
@@ -234,7 +252,9 @@ func ensurePromptManifest(r *Run) (*PromptManifest, error) {
 			return nil, err
 		}
 		r.Manifest = loaded
+		runNotesMu.Lock()
 		r.Notes = notes
+		runNotesMu.Unlock()
 		if r.Events != nil {
 			r.Events.SetManifestHash(loaded.ManifestHash)
 		}
@@ -246,7 +266,9 @@ func ensurePromptManifest(r *Run) (*PromptManifest, error) {
 		return nil, err
 	}
 	r.Manifest = expected
+	runNotesMu.Lock()
 	r.Notes = notes
+	runNotesMu.Unlock()
 	if r.Events != nil {
 		r.Events.SetManifestHash(expected.ManifestHash)
 	}

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -15,11 +17,13 @@ import (
 )
 
 const (
-	apiVersion           = "v1"
-	maxAPIArtifactBytes  = 512 * 1024
-	maxCheckPreviewBytes = 16 * 1024
-	defaultLogTailLines  = 2000
-	ssePollInterval      = 400 * time.Millisecond
+	apiVersion                = "v1"
+	maxAPIArtifactBytes       = 512 * 1024
+	maxCheckPreviewBytes      = 16 * 1024
+	defaultLogTailLines       = 2000
+	ssePollInterval           = 400 * time.Millisecond
+	sseKeepaliveInterval      = 15 * time.Second
+	sseFallbackStatusInterval = 5 * time.Second
 )
 
 type cachedRunEntry struct {
@@ -28,22 +32,79 @@ type cachedRunEntry struct {
 	summary runSummary
 }
 
-// runsCache caches summarized runs keyed by RunID and invalidated per-entry by runDirMtime.
+type cachedDirEntry struct {
+	mtime int64
+	id    RunID
+	ok    bool
+}
+
+// runsCache caches summarized runs keyed by RunID and directory->RunID lookups,
+// invalidated per-entry by runDirMtime so unchanged dirs skip re-parsing run.json/ctx.json.
 type runsCache struct {
-	mu      sync.Mutex
-	entries map[RunID]cachedRunEntry
-	hits    int
-	misses  int
+	mu       sync.Mutex
+	entries  map[RunID]cachedRunEntry
+	dirCache map[string]cachedDirEntry
+	hits     int
+	misses   int
 }
 
 func newRunsCache() *runsCache {
-	return &runsCache{entries: map[RunID]cachedRunEntry{}}
+	return &runsCache{
+		entries:  map[RunID]cachedRunEntry{},
+		dirCache: map[string]cachedDirEntry{},
+	}
+}
+
+func (c *runsCache) scanRunDirsLocked(root string) map[RunID]string {
+	if c.dirCache == nil {
+		c.dirCache = map[string]cachedDirEntry{}
+	}
+	dirs, newest := map[RunID]string{}, map[RunID]int64{}
+	seenDirs := map[string]bool{}
+	for _, pat := range []string{"*", "*/attempt-*", "repos/*/*", "repos/*/*/attempt-*"} {
+		for _, marker := range []string{"events.jsonl", runRecordFile} {
+			files, _ := filepath.Glob(filepath.Join(root, pat, marker))
+			for _, f := range files {
+				dir := filepath.Dir(f)
+				if seenDirs[dir] {
+					continue
+				}
+				seenDirs[dir] = true
+				mt := runDirMtime(dir)
+				if mt == 0 {
+					if fi, err := os.Stat(f); err == nil {
+						mt = fi.ModTime().UnixNano()
+					}
+				}
+				var id RunID
+				var ok bool
+				if dent, cached := c.dirCache[dir]; cached && dent.mtime == mt {
+					id, ok = dent.id, dent.ok
+				} else {
+					id, ok = resolveDirRunID(root, dir)
+					c.dirCache[dir] = cachedDirEntry{mtime: mt, id: id, ok: ok}
+				}
+				if !ok {
+					continue
+				}
+				if mt >= newest[id] {
+					dirs[id], newest[id] = dir, mt
+				}
+			}
+		}
+	}
+	for dir := range c.dirCache {
+		if !seenDirs[dir] {
+			delete(c.dirCache, dir)
+		}
+	}
+	return dirs
 }
 
 func (c *runsCache) list(root string, now time.Time) []runSummary {
-	dirs := runDirs(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	dirs := c.scanRunDirsLocked(root)
 
 	for id := range c.entries {
 		if _, ok := dirs[id]; !ok {
@@ -194,31 +255,31 @@ func projectCtx(c *Ctx) map[string]any {
 		repoName = filepath.Base(filepath.Clean(c.Repo))
 	}
 	return map[string]any{
-		"repo":              repoName,
-		"issue":             c.Issue,
-		"title":             c.Title,
-		"body":              c.Body,
-		"evidence":          c.Evidence,
-		"feedback":          c.Feedback,
-		"last_revise":       c.LastRevise,
-		"check_out":         c.CheckOut,
-		"diff":              c.Diff,
-		"summary":           c.Summary,
-		"level":             c.Level,
-		"verdict":           c.Verdict,
-		"rounds":            c.Rounds,
-		"objective":         c.Objective,
-		"points":            c.Points,
-		"points_derived":    c.PointsDerived,
-		"files":             c.Files,
-		"verification":      c.Verification,
-		"merged":            c.Merged,
-		"pr":                c.PR,
-		"partial":           c.Partial,
-		"units":             c.Units,
-		"unit_idx":          c.UnitIdx,
-		"handoff":           c.Handoff,
-		"blocked_units":     c.BlockedUnits,
+		"repo":               repoName,
+		"issue":              c.Issue,
+		"title":              c.Title,
+		"body":               c.Body,
+		"evidence":           c.Evidence,
+		"feedback":           c.Feedback,
+		"last_revise":        c.LastRevise,
+		"check_out":          c.CheckOut,
+		"diff":               c.Diff,
+		"summary":            c.Summary,
+		"level":              c.Level,
+		"verdict":            c.Verdict,
+		"rounds":             c.Rounds,
+		"objective":          c.Objective,
+		"points":             c.Points,
+		"points_derived":     c.PointsDerived,
+		"files":              c.Files,
+		"verification":       c.Verification,
+		"merged":             c.Merged,
+		"pr":                 c.PR,
+		"partial":            c.Partial,
+		"units":              c.Units,
+		"unit_idx":           c.UnitIdx,
+		"handoff":            c.Handoff,
+		"blocked_units":      c.BlockedUnits,
 		"cost":               c.Cost,
 		"cost_unknown":       c.CostUnknown,
 		"prior_cost":         c.PriorCost,
@@ -227,13 +288,13 @@ func projectCtx(c *Ctx) map[string]any {
 		"allow_scope_change": c.AllowScopeChange,
 		"base_ref_name":      c.BaseRefName,
 		"run_budget":         c.RunBudget,
-		"export":            c.Export,
-		"base":              c.Base,
-		"branch":            c.Branch,
-		"issue_url":         c.IssueURL,
-		"jira_key":          c.JiraKey,
-		"management_error":  c.ManagementError,
-		"comments":          c.Comments,
+		"export":             c.Export,
+		"base":               c.Base,
+		"branch":             c.Branch,
+		"issue_url":          c.IssueURL,
+		"jira_key":           c.JiraKey,
+		"management_error":   c.ManagementError,
+		"comments":           c.Comments,
 	}
 }
 
@@ -255,7 +316,256 @@ func hasCheckArtifacts(dir string) bool {
 	return len(matches) > 0
 }
 
-func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, runnerFor func(string) (*Runner, error), authValid func(*http.Request) bool) {
+func readCappedHeadFile(path string, maxBytes int) (string, bool, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false, false
+	}
+	if maxBytes > 0 && len(b) > maxBytes {
+		return string(b[:maxBytes]), true, true
+	}
+	return string(b), false, true
+}
+
+func hasProposalFiles(dir string) bool {
+	entries, err := os.ReadDir(filepath.Join(dir, "field-guide-proposals"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() || !isSingleSegment(e.Name()) {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".json") || strings.HasSuffix(e.Name(), ".md") {
+			return true
+		}
+	}
+	return false
+}
+
+func transcriptStateForDir(name string) string {
+	// Transcript dirs are named <provider>-<state>-<rand> or <provider>-<state>-<worker>-<rand>.
+	parts := strings.Split(name, "-")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[1]
+}
+
+type nodeSummary struct {
+	Visits             int      `json:"visits"`
+	LastOutcome        string   `json:"last_outcome,omitempty"`
+	PromptTreeHash     string   `json:"prompt_tree_hash,omitempty"`
+	DurationMs         int64    `json:"duration_ms,omitempty"`
+	CostUSD            float64  `json:"cost_usd,omitempty"`
+	TranscriptSessions []string `json:"transcript_sessions,omitempty"`
+}
+
+func buildRunNodeSummaries(dir string, id RunID, rs runSummary, statsPath string) map[string]nodeSummary {
+	nodes := map[string]nodeSummary{}
+	for _, st := range rs.Steps {
+		if st.State == "" {
+			continue
+		}
+		ns := nodes[st.State]
+		ns.Visits++
+		ns.LastOutcome = st.Out
+		nodes[st.State] = ns
+	}
+	if m, err := loadPromptManifest(dir); err == nil && m != nil {
+		for state, h := range m.PromptTree {
+			if state == "" {
+				continue
+			}
+			ns := nodes[state]
+			ns.PromptTreeHash = h
+			nodes[state] = ns
+		}
+	}
+	spanDur := map[string]int64{}
+	for _, l := range readAllJSONLines(filepath.Join(dir, "events.jsonl")) {
+		var e struct {
+			Event      string `json:"event"`
+			Kind       string `json:"kind"`
+			Phase      string `json:"phase"`
+			DurationMs int64  `json:"duration_ms"`
+		}
+		if json.Unmarshal(l, &e) == nil && e.Event == "span_end" && e.Kind == "state" && e.Phase != "" && e.DurationMs > 0 {
+			spanDur[e.Phase] += e.DurationMs
+		}
+	}
+	for state, d := range spanDur {
+		ns := nodes[state]
+		ns.DurationMs = d
+		nodes[state] = ns
+	}
+	statsDur := map[string]int64{}
+	for _, st := range readRunStats(statsPath, rs.RunID, id.Repo, id.Issue) {
+		if st.State == "" {
+			continue
+		}
+		ns := nodes[st.State]
+		ns.CostUSD += st.CostUSD
+		statsDur[st.State] += int64(st.DurationMs)
+		nodes[st.State] = ns
+	}
+	for state, d := range statsDur {
+		ns := nodes[state]
+		if ns.DurationMs == 0 && d > 0 {
+			ns.DurationMs = d
+		}
+		nodes[state] = ns
+	}
+	if entries, err := os.ReadDir(filepath.Join(dir, "transcripts")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !isSingleSegment(e.Name()) {
+				continue
+			}
+			st := transcriptStateForDir(e.Name())
+			if st == "" {
+				continue
+			}
+			if _, ok := parseStateName(st); !ok {
+				isOffgraph := false
+				for s := numStates; s < numSteps; s++ {
+					if steps[s].Name == st {
+						isOffgraph = true
+						break
+					}
+				}
+				if !isOffgraph {
+					continue
+				}
+			}
+			ns := nodes[st]
+			ns.TranscriptSessions = append(ns.TranscriptSessions, e.Name())
+			nodes[st] = ns
+		}
+		for state, ns := range nodes {
+			if len(ns.TranscriptSessions) > 1 {
+				sort.Strings(ns.TranscriptSessions)
+				nodes[state] = ns
+			}
+		}
+	}
+	return nodes
+}
+
+func serveRunProposals(w http.ResponseWriter, id RunID, dir string) {
+	type proposalInfo struct {
+		Name  string `json:"name"`
+		Kind  string `json:"kind"`
+		Size  int64  `json:"size"`
+		Mtime string `json:"mtime,omitempty"`
+	}
+	pDir := filepath.Join(dir, "field-guide-proposals")
+	entries, err := os.ReadDir(pDir)
+	proposals := []proposalInfo{}
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !isSingleSegment(e.Name()) {
+				continue
+			}
+			var kind string
+			switch {
+			case strings.HasSuffix(e.Name(), ".json"):
+				kind = "json"
+			case strings.HasSuffix(e.Name(), ".md"):
+				kind = "md"
+			default:
+				continue
+			}
+			var size int64
+			mt := ""
+			if fi, err := e.Info(); err == nil {
+				size = fi.Size()
+				mt = fi.ModTime().UTC().Format(time.RFC3339)
+			}
+			proposals = append(proposals, proposalInfo{Name: e.Name(), Kind: kind, Size: size, Mtime: mt})
+		}
+	}
+	sort.Slice(proposals, func(i, j int) bool { return proposals[i].Name < proposals[j].Name })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api":       apiVersion,
+		"run_id":    id.String(),
+		"proposals": proposals,
+	})
+}
+
+func handleApplyProposal(w http.ResponseWriter, r *http.Request, id RunID, dir, root, file string, baseProfile Profile, authValid func(*http.Request) bool) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if authValid == nil || !authValid(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !isSingleSegment(file) || !strings.HasSuffix(file, ".json") {
+		http.Error(w, "invalid proposal filename", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Confirm bool `json:"confirm"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
+		http.Error(w, "invalid apply request", http.StatusBadRequest)
+		return
+	}
+	if !body.Confirm {
+		http.Error(w, "explicit confirmation (confirm=true) is required", http.StatusBadRequest)
+		return
+	}
+	pDir := filepath.Join(dir, "field-guide-proposals")
+	propPath := filepath.Join(pDir, file)
+	realPDir, err := filepath.EvalSymlinks(pDir)
+	if err != nil {
+		http.Error(w, "proposal not found", http.StatusNotFound)
+		return
+	}
+	realProp, err := filepath.EvalSymlinks(propPath)
+	if err != nil {
+		http.Error(w, "proposal not found", http.StatusNotFound)
+		return
+	}
+	if !within(realPDir, realProp) || realProp == realPDir {
+		http.Error(w, "forbidden proposal path", http.StatusForbidden)
+		return
+	}
+	fi, err := os.Stat(realProp)
+	if err != nil || fi.IsDir() {
+		http.Error(w, "proposal not found", http.StatusNotFound)
+		return
+	}
+	fgDir := baseProfile.FieldGuideDir
+	if prof, perr := loadRunProfile(dir); perr == nil && strings.TrimSpace(prof.FieldGuideDir) != "" {
+		fgDir = prof.FieldGuideDir
+	}
+	if strings.TrimSpace(fgDir) == "" {
+		http.Error(w, "field_guide_dir is not configured", http.StatusBadRequest)
+		return
+	}
+	if err := applyDistillProposal(realProp, fgDir, true, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	appendAuditEvent(root, map[string]any{
+		"event":       "proposal-applied",
+		"run_id":      id.String(),
+		"file":        file,
+		"remote_addr": r.RemoteAddr,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api":     apiVersion,
+		"run_id":  id.String(),
+		"file":    file,
+		"applied": true,
+	})
+}
+
+func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, baseProfile Profile, allowedRoots []string, runnerFor func(string) (*Runner, error), authValid func(*http.Request) bool) {
 	if cache == nil {
 		cache = newRunsCache()
 	}
@@ -368,17 +678,21 @@ func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, runnerFor
 				rs.Issue = strconv.Itoa(id.Issue)
 				rs.Attempt = id.Attempt
 				c, hasCtx := readCtxFile(dir)
-				hasDiff := (hasCtx && strings.TrimSpace(c.Diff) != "") || fileExists(filepath.Join(dir, "diff.patch"))
+				rec, _ := LoadRunRecord(dir)
+				hasDiff := (rec != nil && rec.DiffArtifact != "") || (hasCtx && strings.TrimSpace(c.Diff) != "") || fileExists(filepath.Join(dir, "diff.patch"))
 				writeJSON(w, http.StatusOK, map[string]any{
 					"api":    apiVersion,
 					"run_id": id.String(),
 					"run":    rs,
+					"nodes":  buildRunNodeSummaries(dir, id, rs, statsFile()),
 					"artifacts": map[string]bool{
 						"has_diff":       hasDiff,
 						"has_transcript": hasTranscriptSessions(dir),
 						"has_log":        fileExists(filepath.Join(dir, "run.log")),
 						"has_ctx":        hasCtx,
 						"has_checks":     hasCheckArtifacts(dir),
+						"has_session":    fileExists(filepath.Join(dir, "session.md")),
+						"has_proposals":  hasProposalFiles(dir),
 					},
 				})
 				return
@@ -397,17 +711,69 @@ func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, runnerFor
 					return
 				}
 				diff := ""
-				if c, ok := readCtxFile(dir); ok && c.Diff != "" {
+				truncated := false
+				source := ""
+				diffHash := ""
+				if rec, rerr := LoadRunRecord(dir); rerr == nil && rec != nil && rec.DiffArtifact != "" {
+					if verr := verifyDiffArtifact(dir, rec.DiffArtifact, rec.DiffHash); verr != nil {
+						http.Error(w, "diff artifact verification failed: "+verr.Error(), http.StatusConflict)
+						return
+					}
+					artPath := filepath.Join(dir, filepath.FromSlash(rec.DiffArtifact))
+					if content, trunc, ok := readCappedHeadFile(artPath, maxAPIArtifactBytes); ok {
+						diff, truncated, source, diffHash = content, trunc, "artifact", rec.DiffHash
+					}
+				} else if c, ok := readCtxFile(dir); ok && c.Diff != "" {
 					diff = c.Diff
-				} else if b, err := os.ReadFile(filepath.Join(dir, "diff.patch")); err == nil {
-					diff = string(b)
+					source = "ctx"
+					if len(diff) > maxAPIArtifactBytes {
+						diff = diff[:maxAPIArtifactBytes]
+						truncated = true
+					}
+				} else if content, trunc, ok := readCappedHeadFile(filepath.Join(dir, "diff.patch"), maxAPIArtifactBytes); ok {
+					diff, truncated, source = content, trunc, "patch"
 				}
-				writeJSON(w, http.StatusOK, map[string]any{
+				resp := map[string]any{
 					"api":       apiVersion,
 					"run_id":    id.String(),
 					"available": diff != "",
+					"truncated": truncated,
 					"diff":      diff,
+				}
+				if source != "" {
+					resp["source"] = source
+				}
+				if diffHash != "" {
+					resp["diff_hash"] = diffHash
+				}
+				writeJSON(w, http.StatusOK, resp)
+			case "session":
+				if r.Method != http.MethodGet {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				session, truncated, avail := readCappedHeadFile(filepath.Join(dir, "session.md"), maxAPIArtifactBytes)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"api":       apiVersion,
+					"run_id":    id.String(),
+					"available": avail,
+					"truncated": truncated,
+					"session":   session,
 				})
+			case "proposals":
+				if len(sub) == 1 {
+					if r.Method != http.MethodGet {
+						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+						return
+					}
+					serveRunProposals(w, id, dir)
+					return
+				}
+				if len(sub) == 3 && sub[2] == "apply" {
+					handleApplyProposal(w, r, id, dir, root, sub[1], baseProfile, authValid)
+					return
+				}
+				http.NotFound(w, r)
 			case "transcript":
 				if r.Method != http.MethodGet {
 					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -495,7 +861,7 @@ func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, runnerFor
 					"cancelled": true,
 				})
 			case "replay":
-				handleRunReplay(w, r, id, dir, root, runnerFor, authValid)
+				handleRunReplay(w, r, id, dir, root, baseProfile, allowedRoots, runnerFor, authValid)
 			default:
 				http.NotFound(w, r)
 			}
@@ -510,6 +876,83 @@ func fileExists(path string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+func peekEventExit(line json.RawMessage) (exit string, isExit bool, isResume bool) {
+	var e struct {
+		Exit  string `json:"exit"`
+		Event string `json:"event"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return "", false, false
+	}
+	if e.Event == "resume" {
+		return "", false, true
+	}
+	if e.Exit != "" {
+		return e.Exit, true, false
+	}
+	return "", false, false
+}
+
+// readEventsFromOffset reads only complete newline-terminated JSONL lines starting at offset.
+// If the file shrank (truncation/rotation), it resets offset and cursor to 0.
+func readEventsFromOffset(path string, offset int64, cursor int) (events []json.RawMessage, newOffset int64, newCursor int, exitStatus string, exitChanged bool) {
+	newOffset, newCursor = offset, cursor
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) && offset > 0 {
+			return nil, 0, 0, "", true
+		}
+		return nil, offset, cursor, "", false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, offset, cursor, "", false
+	}
+	if fi.Size() < offset {
+		offset = 0
+		newOffset = 0
+		newCursor = 0
+		exitStatus = ""
+		exitChanged = true
+	}
+	if fi.Size() == offset {
+		return nil, newOffset, newCursor, exitStatus, exitChanged
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, newOffset, newCursor, exitStatus, exitChanged
+	}
+	data, err := io.ReadAll(f)
+	if err != nil || len(data) == 0 {
+		return nil, newOffset, newCursor, exitStatus, exitChanged
+	}
+	lastNL := bytes.LastIndexByte(data, '\n')
+	if lastNL < 0 {
+		// Partial trailing line not yet terminated by newline; wait for next poll.
+		return nil, newOffset, newCursor, exitStatus, exitChanged
+	}
+	complete := data[:lastNL+1]
+	newOffset = offset + int64(lastNL+1)
+	for _, rawLine := range bytes.Split(complete, []byte{'\n'}) {
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+			continue
+		}
+		msg := make(json.RawMessage, len(trimmed))
+		copy(msg, trimmed)
+		events = append(events, msg)
+		newCursor++
+		if ex, isEx, isRes := peekEventExit(msg); isRes {
+			exitStatus = ""
+			exitChanged = true
+		} else if isEx {
+			exitStatus = ex
+			exitChanged = true
+		}
+	}
+	return events, newOffset, newCursor, exitStatus, exitChanged
+}
+
 func serveRunEvents(w http.ResponseWriter, r *http.Request, id RunID, dir string) {
 	after := 0
 	if as := r.URL.Query().Get("after"); as != "" {
@@ -519,6 +962,10 @@ func serveRunEvents(w http.ResponseWriter, r *http.Request, id RunID, dir string
 			return
 		}
 		after = n
+	} else if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		if n, err := strconv.Atoi(lastID); err == nil && n >= 0 {
+			after = n
+		}
 	}
 	limit := 0
 	if ls := r.URL.Query().Get("limit"); ls != "" {
@@ -563,46 +1010,90 @@ func serveRunEvents(w http.ResponseWriter, r *http.Request, id RunID, dir string
 	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
 
-	cursor := after
-	sendBatch := func() bool {
-		all := readAllJSONLines(evPath)
-		if cursor < len(all) {
-			for i := cursor; i < len(all); i++ {
-				_, _ = w.Write([]byte("id: " + strconv.Itoa(i+1) + "\ndata: "))
-				_, _ = w.Write(all[i])
-				_, _ = w.Write([]byte("\n\n"))
-			}
-			cursor = len(all)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		rs, ok := readRun(dir, time.Now())
-		if ok && rs.Exit != "" && cursor >= len(all) {
-			payload, _ := json.Marshal(map[string]string{"exit": rs.Exit})
-			_, _ = w.Write([]byte("event: end\ndata: "))
-			_, _ = w.Write(payload)
+	var offset int64
+	cursor := 0
+	exitStatus := ""
+	writeEvents := func(batch []json.RawMessage, startCursor int) {
+		for i, ev := range batch {
+			_, _ = w.Write([]byte("id: " + strconv.Itoa(startCursor+i+1) + "\ndata: "))
+			_, _ = w.Write(ev)
 			_, _ = w.Write([]byte("\n\n"))
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return true
 		}
-		return false
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	sendEnd := func(exit string) {
+		payload, _ := json.Marshal(map[string]string{"exit": exit})
+		_, _ = w.Write([]byte("event: end\ndata: "))
+		_, _ = w.Write(payload)
+		_, _ = w.Write([]byte("\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 
-	if sendBatch() {
+	// Initial read from byte 0 so we advance offset cleanly past already-seen events.
+	initBatch, newOffset, newCursor, ex, exChanged := readEventsFromOffset(evPath, 0, 0)
+	offset = newOffset
+	cursor = newCursor
+	if exChanged {
+		exitStatus = ex
+	}
+	if after < len(initBatch) {
+		writeEvents(initBatch[after:], after)
+	}
+	if exitStatus == "" {
+		if rs, ok := readRun(dir, time.Now()); ok && rs.Exit != "" {
+			exitStatus = rs.Exit
+		}
+	}
+	if exitStatus != "" {
+		sendEnd(exitStatus)
 		return
 	}
+
 	ticker := time.NewTicker(ssePollInterval)
 	defer ticker.Stop()
+	lastActivity := time.Now()
+	lastStatusCheck := time.Now()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-ticker.C:
-			if sendBatch() {
+		case now := <-ticker.C:
+			prevCursor := cursor
+			batch, newOff, newCur, ex, exChanged := readEventsFromOffset(evPath, offset, cursor)
+			offset = newOff
+			cursor = newCur
+			if exChanged {
+				exitStatus = ex
+			}
+			if len(batch) > 0 {
+				startCur := prevCursor
+				if newCur-len(batch) < prevCursor {
+					// File was truncated/rotated and reset cursor to 0.
+					startCur = 0
+				}
+				writeEvents(batch, startCur)
+				lastActivity = now
+			}
+			if exitStatus == "" && now.Sub(lastStatusCheck) >= sseFallbackStatusInterval {
+				lastStatusCheck = now
+				if rs, ok := readRun(dir, now); ok && rs.Exit != "" {
+					exitStatus = rs.Exit
+				}
+			}
+			if exitStatus != "" {
+				sendEnd(exitStatus)
 				return
+			}
+			if now.Sub(lastActivity) >= sseKeepaliveInterval {
+				_, _ = w.Write([]byte(": keepalive\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				lastActivity = now
 			}
 		}
 	}

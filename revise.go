@@ -289,17 +289,29 @@ func nextRevisionWorktreeDir(mainRepo string, issue int) (string, error) {
 }
 
 func restoreCandidatePatch(ctx context.Context, p Profile, wtDir, scratchDir string, rec *RunRecord) error {
-	if rec == nil || rec.CandidateTree == "" {
+	if rec == nil {
 		return nil
 	}
-	headTreeOut, err := shWithProfile(p, ctx, wtDir, "git", "rev-parse", "HEAD^{tree}")
-	if err == nil && strings.TrimSpace(headTreeOut) == rec.CandidateTree {
-		return nil
-	}
-	if statusOut, err := shWithProfile(p, ctx, wtDir, "git", "status", "--porcelain"); err == nil && strings.TrimSpace(statusOut) != "" {
-		// Worktree already has local changes; check if write-tree matches candidate.
-		if wtTree, err := shWithProfile(p, ctx, wtDir, "git", "write-tree"); err == nil && strings.TrimSpace(wtTree) == rec.CandidateTree {
+	var treeErr error
+	if rec.CandidateTree != "" {
+		headTreeOut, err := shWithProfile(p, ctx, wtDir, "git", "rev-parse", "HEAD^{tree}")
+		if err == nil && strings.TrimSpace(headTreeOut) == rec.CandidateTree {
 			return nil
+		}
+		if statusOut, err := shWithProfile(p, ctx, wtDir, "git", "status", "--porcelain"); err == nil && strings.TrimSpace(statusOut) != "" {
+			// Worktree already has local changes; check if write-tree matches candidate.
+			if wtTree, err := shWithProfile(p, ctx, wtDir, "git", "write-tree"); err == nil && strings.TrimSpace(wtTree) == rec.CandidateTree {
+				return nil
+			}
+		}
+		// Prefer tree-exact restoration over git apply to avoid conflicts on multi-commit revision artifacts.
+		if out, err := shWithProfile(p, ctx, wtDir, "git", "read-tree", rec.CandidateTree); err == nil {
+			if out, err := shWithProfile(p, ctx, wtDir, "git", "checkout-index", "-a", "-f"); err != nil {
+				return fmt.Errorf("checkout candidate tree %s: %w: %s", rec.CandidateTree, err, tail(out, 300))
+			}
+			return nil
+		} else {
+			treeErr = fmt.Errorf("restore candidate tree %s: %w: %s", rec.CandidateTree, err, tail(out, 300))
 		}
 	}
 	if rec.DiffArtifact != "" && scratchDir != "" {
@@ -312,11 +324,8 @@ func restoreCandidatePatch(ctx context.Context, p Profile, wtDir, scratchDir str
 			}
 		}
 	}
-	if out, err := shWithProfile(p, ctx, wtDir, "git", "read-tree", rec.CandidateTree); err != nil {
-		return fmt.Errorf("restore candidate tree %s: %w: %s", rec.CandidateTree, err, tail(out, 300))
-	}
-	if out, err := shWithProfile(p, ctx, wtDir, "git", "checkout-index", "-a", "-f"); err != nil {
-		return fmt.Errorf("checkout candidate tree %s: %w: %s", rec.CandidateTree, err, tail(out, 300))
+	if treeErr != nil {
+		return treeErr
 	}
 	return nil
 }
@@ -421,6 +430,23 @@ func prepareRevision(ctx context.Context, p Profile, loc *LocatedRun, spec Revis
 				if out, err := shWithProfile(p, ctx, mainRepo, "git", "fetch", "--", "origin", branch); err != nil {
 					return nil, 0, fmt.Errorf("fetch origin %s: %w: %s", branch, err, tail(out, 300))
 				}
+				baseRef := c.Base
+				if baseRef == "" {
+					baseRef = baseBranch(p)
+				}
+				var fetchBase string
+				if strings.HasPrefix(baseRef, "origin/") {
+					fetchBase = strings.TrimPrefix(baseRef, "origin/")
+				} else if strings.HasPrefix(c.BaseRefName, "origin/") {
+					fetchBase = strings.TrimPrefix(c.BaseRefName, "origin/")
+				} else if prView != nil && prView.BaseRefName != "" {
+					fetchBase = strings.TrimPrefix(prView.BaseRefName, "origin/")
+				}
+				if fetchBase != "" && fetchBase != branch {
+					if out, err := shWithProfile(p, ctx, mainRepo, "git", "fetch", "--", "origin", fetchBase); err != nil {
+						return nil, 0, fmt.Errorf("fetch origin %s: %w: %s", fetchBase, err, tail(out, 300))
+					}
+				}
 				if rec.PRHead != "" {
 					remoteHeadOut, err := shWithProfile(p, ctx, mainRepo, "git", "rev-parse", "refs/remotes/origin/"+branch)
 					if err != nil {
@@ -517,6 +543,7 @@ func prepareRevision(ctx context.Context, p Profile, loc *LocatedRun, spec Revis
 	r, err := NewRun(loc.ID, p, ctx, RunOptions{
 		Ctx:        c,
 		Events:     evWriter,
+		Stats:      NewStatsWriter(statsFile(), loc.ID),
 		Record:     rec,
 		ScratchDir: loc.ScratchDir,
 		Budget:     NewBudget(p.RunLimit, p.SessionLimit),
@@ -525,6 +552,10 @@ func prepareRevision(ctx context.Context, p Profile, loc *LocatedRun, spec Revis
 	if err != nil {
 		_ = evWriter.Close()
 		return nil, 0, fmt.Errorf("create revision run: %w", err)
+	}
+	if _, err := ensureRevisionPromptManifest(r); err != nil {
+		_ = evWriter.Close()
+		return nil, 0, fmt.Errorf("ensure revision prompt manifest: %w", err)
 	}
 	r.Rounds = max(rec.Rounds, c.Rounds)
 	c.Rounds = r.Rounds
@@ -543,6 +574,41 @@ func prepareRevision(ctx context.Context, p Profile, loc *LocatedRun, spec Revis
 		startState = Plan
 	}
 	return r, startState, nil
+}
+
+func ensureRevisionPromptManifest(r *Run) (*PromptManifest, error) {
+	m, err := ensurePromptManifest(r)
+	if err == nil {
+		return m, nil
+	}
+	if !strings.HasPrefix(err.Error(), "manifest ") || !strings.Contains(err.Error(), "mismatch") {
+		return nil, err
+	}
+	// Distinguish a tampered manifest hash (must fail closed) from a legitimate
+	// profile/model/prompt override between the original run and a revision.
+	if _, loadErr := loadPromptManifest(r.scratchDir); loadErr != nil {
+		return nil, loadErr
+	}
+	notes, notesHash, nerr := readNotesDir(r.Profile.NotesDir, r.Steps)
+	if nerr != nil {
+		return nil, nerr
+	}
+	updated, berr := buildPromptManifest(r.Profile, r.Steps, notes, notesHash)
+	if berr != nil {
+		return nil, berr
+	}
+	if werr := writePromptManifest(r.scratchDir, updated); werr != nil {
+		return nil, werr
+	}
+	runNotesMu.Lock()
+	r.Notes = notes
+	runNotesMu.Unlock()
+	r.Manifest = updated
+	if r.Events != nil {
+		r.Events.SetManifestHash(updated.ManifestHash)
+	}
+	r.Event(map[string]any{"event": "revision-manifest-refreshed", "manifest_hash": updated.ManifestHash})
+	return updated, nil
 }
 
 func reviseCLI(ctx context.Context, p Profile, sb SandboxConfig, args []string) error {
@@ -699,7 +765,33 @@ func reviseCLI(ctx context.Context, p Profile, sb SandboxConfig, args []string) 
 
 	exit := run(r, startState)
 	followUp(r, exit)
-	r.Event(map[string]any{"event": "exit", "exit": string(exit), "pr": r.Ctx.PR, "branch": r.Ctx.Branch})
+	if err := writeSessionMarkdown(r, exit, time.Now().UTC()); err != nil {
+		r.Event(map[string]any{"event": "session-md-error", "err": err.Error()})
+	}
+	if p.Management.Mode == "service" && exit != Ready {
+		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		m, merr := newManager(dctx, r.Ctx.Repo, p)
+		if merr == nil {
+			merr = m.deactivate(dctx, r.Ctx.Issue, string(exit))
+		}
+		if merr != nil {
+			r.Ctx.ManagementError = merr.Error()
+			r.Event(map[string]any{"event": "management-deactivation-failed", "err": merr.Error()})
+		}
+		cancel()
+	}
+	cleanupWorktree(r)
+	snap := r.Budget.Snapshot()
+	r.Event(map[string]any{
+		"event":                      "exit",
+		"exit":                       string(exit),
+		"pr":                         r.Ctx.PR,
+		"branch":                     r.Ctx.Branch,
+		"cost_usd":                   snap.Spent,
+		"usage":                      snap.Spent,
+		"usage_unit":                 p.unit(),
+		"sessions_with_unknown_cost": snap.Unknown,
+	})
 	if exit == Errored || exit == Stopped {
 		return fmt.Errorf("revision ended with %s", exit)
 	}

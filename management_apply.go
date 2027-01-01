@@ -146,7 +146,7 @@ func (m *manager) preview(ctx context.Context, plan WorkPlan) (*Preview, error) 
 			return nil
 		}
 		m.state.Previews[p.Digest], result = p, p
-		return m.save()
+		return m.appendPreviewUpdate(ctx, p)
 	})
 	return result, err
 }
@@ -162,7 +162,22 @@ func (m *manager) apply(ctx context.Context, digest string) error {
 	if !digestPattern.MatchString(digest) {
 		return fmt.Errorf("approval requires an exact preview digest")
 	}
-	return m.locked(ctx, func() (applyErr error) {
+	store := m.ensureStore()
+	lease, err := store.AcquireLease(ctx, "apply", m.effectiveHostID(), m.effectiveLeaseTTL())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = store.ReleaseLease(context.Background(), lease)
+	}()
+	return m.applyFenced(ctx, digest, lease)
+}
+
+func (m *manager) applyFenced(ctx context.Context, digest string, lease ManagementLease) error {
+	if !digestPattern.MatchString(digest) {
+		return fmt.Errorf("approval requires an exact preview digest")
+	}
+	return m.lockedFenced(ctx, lease.FencingToken, func() (applyErr error) {
 		p := m.state.Previews[digest]
 		if p == nil || p.Digest != digest || approvalDigest(*p) != digest || p.Scope != m.scope || p.Policy != m.policy() {
 			return fmt.Errorf("unknown, altered or stale preview; preview again")
@@ -183,7 +198,14 @@ func (m *manager) apply(ctx context.Context, digest string) error {
 				if errors.As(applyErr, &limit) {
 					p.Next = time.Now().Add(limit.after)
 				}
-				if saveErr := m.save(); saveErr != nil {
+				persistCtx := ctx
+				if persistCtx.Err() != nil {
+					persistCtx = context.Background()
+				}
+				if saveErr := m.appendPreviewUpdate(persistCtx, p); saveErr != nil {
+					applyErr = errors.Join(applyErr, saveErr)
+				}
+				if saveErr := m.appendStateError(persistCtx, m.state.Error); saveErr != nil {
 					applyErr = errors.Join(applyErr, saveErr)
 				}
 			}
@@ -209,7 +231,7 @@ func (m *manager) apply(ctx context.Context, digest string) error {
 				return err
 			}
 			p.Started = true
-			if err := m.save(); err != nil {
+			if err := m.appendPreviewUpdate(ctx, p); err != nil {
 				return err
 			}
 		} else {
@@ -324,8 +346,17 @@ func (m *manager) apply(ctx context.Context, digest string) error {
 		if err := m.verifyPaired(ctx, p, ghs, jiras); err != nil {
 			return err
 		}
+		for _, i := range p.Plan.Items {
+			key := GitHubIssueRef(ghs[i.ID].Number).JournalKey()
+			if err := m.appendItemUpdate(ctx, key, m.state.Items[key]); err != nil {
+				return err
+			}
+		}
 		p.Complete, p.Error, m.state.Error = true, "", ""
-		return m.save()
+		if err := m.appendPreviewUpdate(ctx, p); err != nil {
+			return err
+		}
+		return m.appendStateError(ctx, "")
 	})
 }
 

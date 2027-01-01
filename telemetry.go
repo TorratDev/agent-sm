@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	workerOnce  sync.Once
-	cachedWork  string
+	workerOnce sync.Once
+	cachedWork string
 )
 
 // workerLabel returns SM_WORKER if set, otherwise hostname:pid (cached once per process).

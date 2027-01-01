@@ -266,16 +266,19 @@ type ManagedItem struct {
 }
 
 type managementState struct {
-	Scope    string                   `json:"scope"`
-	Previews map[string]*Preview      `json:"previews"`
-	Items    map[string]*ManagedItem  `json:"items"`
-	Ops      map[string]*managementOp `json:"operations"`
-	Error    string                   `json:"error,omitempty"`
+	Scope     string                   `json:"scope"`
+	Previews  map[string]*Preview      `json:"previews"`
+	Items     map[string]*ManagedItem  `json:"items"`
+	Ops       map[string]*managementOp `json:"operations"`
+	Error     string                   `json:"error,omitempty"`
+	LastOpSeq uint64                   `json:"last_op_seq,omitempty"`
 }
 
 type trackerAPI interface {
 	call(context.Context, string, string, string, any, any) error
 }
+
+const managementLeaseTTL = 5 * time.Minute
 
 type manager struct {
 	repo, dir, scope string
@@ -285,6 +288,8 @@ type manager struct {
 	store            ManagementStore
 	state            managementState
 	opSeq            uint64
+	fenceToken       uint64
+	leaseTTL         time.Duration
 }
 
 func (m *manager) ensureStore() ManagementStore {
@@ -352,6 +357,17 @@ func newManager(ctx context.Context, repo string, p Profile) (*manager, error) {
 	return m, nil
 }
 
+func (m *manager) effectiveLeaseTTL() time.Duration {
+	if m.leaseTTL > 0 {
+		return m.leaseTTL
+	}
+	return managementLeaseTTL
+}
+
+func (m *manager) syncOpSeq(store ManagementStore) {
+	m.opSeq = max(m.opSeq, m.state.LastOpSeq, store.LastSeq())
+}
+
 func (m *manager) locked(ctx context.Context, f func() error) error {
 	store := m.ensureStore()
 	return store.WithLock(ctx, func() error {
@@ -360,6 +376,7 @@ func (m *manager) locked(ctx context.Context, f func() error) error {
 			return err
 		}
 		m.state = state
+		m.syncOpSeq(store)
 		return f()
 	})
 }
@@ -372,6 +389,10 @@ func (m *manager) lockedFenced(ctx context.Context, token uint64, f func() error
 			return err
 		}
 		m.state = state
+		m.syncOpSeq(store)
+		prev := m.fenceToken
+		m.fenceToken = token
+		defer func() { m.fenceToken = prev }()
 		return f()
 	})
 }
@@ -380,19 +401,70 @@ func (m *manager) save() error {
 	return m.ensureStore().SaveSnapshot(context.Background(), m.state)
 }
 
-func (m *manager) op(ctx context.Context, id string, create bool, run func(bool) (any, error)) error {
+func (m *manager) appendAndMaybeCompact(ctx context.Context, entry ManagementLogEntry) error {
 	store := m.ensureStore()
+	nextSeq := m.opSeq + 1
+	entry.Seq = nextSeq
+	if entry.Scope == "" {
+		entry.Scope = m.state.Scope
+	}
+	if entry.FencingToken == 0 && m.fenceToken > 0 {
+		entry.FencingToken = m.fenceToken
+	}
+	if err := store.AppendOp(ctx, entry); err != nil {
+		return err
+	}
+	m.opSeq = nextSeq
+	m.state.LastOpSeq = nextSeq
+	if store.ShouldCompact() {
+		return store.Compact(ctx, m.state)
+	}
+	return nil
+}
+
+func (m *manager) appendPreviewUpdate(ctx context.Context, p *Preview) error {
+	payload, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return m.appendAndMaybeCompact(ctx, ManagementLogEntry{
+		Kind:          "preview-update",
+		PreviewDigest: p.Digest,
+		Payload:       payload,
+	})
+}
+
+func (m *manager) appendItemUpdate(ctx context.Context, key string, item *ManagedItem) error {
+	payload, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	return m.appendAndMaybeCompact(ctx, ManagementLogEntry{
+		Kind:    "item-update",
+		ItemKey: key,
+		Payload: payload,
+	})
+}
+
+func (m *manager) appendStateError(ctx context.Context, msg string) error {
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	return m.appendAndMaybeCompact(ctx, ManagementLogEntry{
+		Kind:    "state-error",
+		Payload: payload,
+	})
+}
+
+func (m *manager) op(ctx context.Context, id string, create bool, run func(bool) (any, error)) error {
 	old := m.state.Ops[id]
 	if old != nil && old.State == "done" {
 		return nil
 	}
 	attempted := old != nil
 	m.state.Ops[id] = &managementOp{State: "pending"}
-	m.opSeq++
-	if err := store.AppendOp(context.Background(), ManagementLogEntry{Seq: m.opSeq, Kind: "op-pending", OpID: id}); err != nil {
-		return err
-	}
-	if err := m.save(); err != nil {
+	if err := m.appendAndMaybeCompact(context.Background(), ManagementLogEntry{Kind: "op-pending", OpID: id}); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -401,12 +473,14 @@ func (m *manager) op(ctx context.Context, id string, create bool, run func(bool)
 	result, err := run(create && attempted)
 	if err != nil {
 		m.state.Error = id + ": " + err.Error()
-		m.opSeq++
 		if payload, merr := json.Marshal(m.state.Error); merr == nil {
-			_ = store.AppendOp(ctx, ManagementLogEntry{Seq: m.opSeq, Kind: "op-error", OpID: id, Payload: payload})
-		}
-		if saveErr := m.save(); saveErr != nil {
-			return fmt.Errorf("%v; persist failure: %w", err, saveErr)
+			errCtx := ctx
+			if errCtx.Err() != nil {
+				errCtx = context.Background()
+			}
+			if saveErr := m.appendAndMaybeCompact(errCtx, ManagementLogEntry{Kind: "op-error", OpID: id, Payload: payload}); saveErr != nil {
+				return fmt.Errorf("%v; persist failure: %w", err, saveErr)
+			}
 		}
 		return fmt.Errorf("%s: %w", id, err)
 	}
@@ -415,11 +489,7 @@ func (m *manager) op(ctx context.Context, id string, create bool, run func(bool)
 		return err
 	}
 	m.state.Ops[id] = &managementOp{State: "done", Result: b}
-	m.opSeq++
-	if err := store.AppendOp(ctx, ManagementLogEntry{Seq: m.opSeq, Kind: "op-done", OpID: id, Payload: b}); err != nil {
-		return err
-	}
-	return m.save()
+	return m.appendAndMaybeCompact(ctx, ManagementLogEntry{Kind: "op-done", OpID: id, Payload: b})
 }
 
 func (m *manager) endpoint(n int, suffix string) string {
@@ -495,6 +565,6 @@ func (m *manager) cancel(ctx context.Context, digest string) error {
 			return fmt.Errorf("no incomplete batch with that digest")
 		}
 		p.Cancelled = true
-		return m.save()
+		return m.appendPreviewUpdate(ctx, p)
 	})
 }

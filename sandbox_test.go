@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // worktreeFixture is a main checkout and a linked worktree of it, as runs create them.
@@ -456,5 +457,155 @@ func TestGITOptionalLocksReadOnlySteps(t *testing.T) {
 	}
 	if slices.Contains(rwPod, "GIT_OPTIONAL_LOCKS=0") {
 		t.Errorf("podman writable unexpectedly set GIT_OPTIONAL_LOCKS=0: %v", rwPod)
+	}
+}
+
+func TestRepoLessSandboxArgs(t *testing.T) {
+	home, fgDir := setupExternalFieldGuide(t, true)
+	realFG, err := filepath.EvalSymlinks(fgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SM_SCRATCH_ROOT", t.TempDir())
+	files := t.TempDir()
+	addDir := t.TempDir()
+
+	p := defaultProfile("pi")
+	p.FieldGuideDir = fgDir
+	p.AddDirs = []string{addDir}
+	p.Links = []string{"linked.bin"}
+
+	// sb.Off uses files as working directory when repo is empty.
+	offCmd, err := sandboxed(context.Background(), SandboxConfig{Off: true}, p, "", files, false, ScratchMount{}, []string{"-p"})
+	if err != nil {
+		t.Fatalf("sandboxed off repo-less: %v", err)
+	}
+	if offCmd.Dir != files {
+		t.Fatalf("sb.Off Dir = %q, want %q", offCmd.Dir, files)
+	}
+
+	// bwrap skips repo caches, add_dirs, links, git-common-dir, and repo bind; keeps auth.json:ro and --chdir files.
+	bArgs, err := bwrapArgs(p, "", files, t.TempDir(), false, ScratchMount{})
+	if err != nil {
+		t.Fatalf("bwrapArgs repo-less: %v", err)
+	}
+	bJoined := strings.Join(bArgs, " ")
+	for _, forbidden := range []string{addDir, "linked.bin", "--overlay-src", "sandbox-cache"} {
+		if strings.Contains(bJoined, forbidden) {
+			t.Fatalf("bwrapArgs repo-less leaked %q: %s", forbidden, bJoined)
+		}
+	}
+	for _, want := range []string{
+		"--chdir " + files,
+		filepath.Join(home, ".pi", "agent", "auth.json"),
+		"--ro-bind " + filepath.Clean(realFG) + " " + fieldGuideMount,
+	} {
+		if !strings.Contains(bJoined, want) {
+			t.Fatalf("bwrapArgs repo-less missing %q: %s", want, bJoined)
+		}
+	}
+
+	// podman omits -v repo:/work, add_dirs, links, GIT_DIR; uses -w /sm and keeps auth.json:ro.
+	pArgs, err := podmanArgs(p, "", files, false, ScratchMount{}, "img", "agent-sm-distill", []string{"-p", "@" + filepath.Join(files, "prompt.md")})
+	if err != nil {
+		t.Fatalf("podmanArgs repo-less: %v", err)
+	}
+	pJoined := strings.Join(pArgs, " ")
+	for _, forbidden := range []string{":/work", "GIT_DIR=", "GIT_WORK_TREE=", addDir, "linked.bin"} {
+		if strings.Contains(pJoined, forbidden) {
+			t.Fatalf("podmanArgs repo-less leaked %q: %s", forbidden, pJoined)
+		}
+	}
+	for _, want := range []string{
+		"-w /sm",
+		files + ":/sm:ro",
+		filepath.Join(home, ".pi", "agent", "auth.json") + ":/root/.pi/agent/auth.json:ro",
+		filepath.Clean(realFG) + ":" + fieldGuideMount + ":ro",
+		"@/sm/prompt.md",
+	} {
+		if !strings.Contains(pJoined, want) {
+			t.Fatalf("podmanArgs repo-less missing %q: %s", want, pJoined)
+		}
+	}
+}
+
+func TestSweepSandboxTmpPreservesLockedSession(t *testing.T) {
+	t.Setenv("SM_SCRATCH_ROOT", t.TempDir())
+	root := filepath.Join(scratchRoot(), "sandbox-tmp")
+	active := filepath.Join(root, "active-session")
+	stale := filepath.Join(root, "stale-session")
+	for _, d := range []string{active, stale} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockF, err := os.OpenFile(filepath.Join(active, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(lockF); err != nil {
+		lockF.Close()
+		t.Fatalf("lockFile: %v", err)
+	}
+	defer func() {
+		_ = unlockFile(lockF)
+		_ = lockF.Close()
+	}()
+
+	sweepSandboxTmp()
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("active locked sandbox-tmp dir was removed: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale unlocked sandbox-tmp dir was not removed: %v", err)
+	}
+}
+
+func TestSweepSandboxCacheRemovesDeletedRepoAndOldUnlocked(t *testing.T) {
+	t.Setenv("SM_SCRATCH_ROOT", t.TempDir())
+	jobsRoot := filepath.Join(scratchRoot(), "sandbox-cache", "jobs")
+	existingRepo := t.TempDir()
+	deletedRepo := filepath.Join(t.TempDir(), "gone")
+
+	deletedJob := filepath.Join(jobsRoot, "deleted-repo")
+	liveJob := filepath.Join(jobsRoot, "live-repo")
+	oldJob := filepath.Join(jobsRoot, "old-job")
+	lockedJob := filepath.Join(jobsRoot, "locked-deleted")
+	for _, d := range []string{deletedJob, liveJob, oldJob, lockedJob} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(deletedJob, "repo.path"), deletedRepo, 0o600)
+	writeFile(t, filepath.Join(liveJob, "repo.path"), existingRepo, 0o600)
+	writeFile(t, filepath.Join(lockedJob, "repo.path"), deletedRepo, 0o600)
+	oldTime := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(oldJob, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	lockF, err := os.OpenFile(filepath.Join(lockedJob, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(lockF); err != nil {
+		lockF.Close()
+		t.Fatalf("lockFile: %v", err)
+	}
+	defer func() {
+		_ = unlockFile(lockF)
+		_ = lockF.Close()
+	}()
+
+	sweepSandboxCache()
+	for _, removed := range []string{deletedJob, oldJob} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be pruned, err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{liveJob, lockedJob} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to be preserved, err=%v", kept, err)
+		}
 	}
 }

@@ -337,48 +337,48 @@ func next(s State, o Out, visits [numStates]int) Next {
 
 // Ctx is the typed data steps pass to each other.
 type Ctx struct {
-	Repo            string
-	Issue           int
-	IssueRef        *IssueRef `json:"issue_ref,omitempty"`
-	Title           string
-	Body            string
-	Evidence        string // investigate -> execute
-	Feedback        string // check/review failure -> next execute
-	LastRevise      string // review REVISE -> next review, which confirms each item was done
-	CheckOut        string // check -> review: what the passing checks printed (WARN lines)
-	CheckFail       string `json:"-"` // the failing check's whole output; Feedback keeps only its tail
-	Diff            string // check -> review
-	Summary         string // execute -> review
-	Scratch         string // outside the repo
-	Ghidra          string // ghidra project copy, or "none"
-	Level           string // SM_PUBLISH: "", "pr" or "merge"
-	Verdict         string // reviewer reasons
-	rejected        string // why the last answer failed validation; the retry is told (not saved to ctx.json)
-	Rounds          int    // execute runs so far
-	Objective       string // plan -> everyone
-	Points          []string
-	PointsDerived   bool     // the planner derived the points; publish posts them on the issue
-	Files           []string // plan -> check (scope gate), execute, review
-	Verification    string
-	Merged          bool   // publish merged the PR
-	PR              string // the PR number publish opened, for the follow-up note
-	CommitSHA       string `json:"commit_sha,omitempty"` // final commit SHA from publish
-	Partial         bool   // the last execute said "partial"; the PASS review then sets it from its remaining list, and the run files a follow-up when true
-	Units           []Unit          // plan -> investigate: one session per unit, each sized for about 30 minutes
-	UnitIdx         int
-	CompletedUnits  map[string]bool `json:"completed_units,omitempty"`
-	Handoff         string          // notes earlier units leave for later ones
-	BlockedUnits    int
-	Cost            float64 // known pi usage in USD
-	CostUnknown     int     // sessions without complete native usage
-	RunBudget       float64 // native SM_RUN_LIMIT; 0 disables the run limit
-	Export          string  // prepare -> dispatch: whether the Ghidra export is usable, with its STAMP
-	Base            string
-	Branch          string
-	IssueURL        string
-	JiraKey         string
-	Proposal        *WorkPlan
-	ManagementError string
+	Repo             string
+	Issue            int
+	IssueRef         *IssueRef `json:"issue_ref,omitempty"`
+	Title            string
+	Body             string
+	Evidence         string // investigate -> execute
+	Feedback         string // check/review failure -> next execute
+	LastRevise       string // review REVISE -> next review, which confirms each item was done
+	CheckOut         string // check -> review: what the passing checks printed (WARN lines)
+	CheckFail        string `json:"-"` // the failing check's whole output; Feedback keeps only its tail
+	Diff             string // check -> review
+	Summary          string // execute -> review
+	Scratch          string // outside the repo
+	Ghidra           string // ghidra project copy, or "none"
+	Level            string // SM_PUBLISH: "", "pr" or "merge"
+	Verdict          string // reviewer reasons
+	rejected         string // why the last answer failed validation; the retry is told (not saved to ctx.json)
+	Rounds           int    // execute runs so far
+	Objective        string // plan -> everyone
+	Points           []string
+	PointsDerived    bool     // the planner derived the points; publish posts them on the issue
+	Files            []string // plan -> check (scope gate), execute, review
+	Verification     string
+	Merged           bool   // publish merged the PR
+	PR               string // the PR number publish opened, for the follow-up note
+	CommitSHA        string `json:"commit_sha,omitempty"` // final commit SHA from publish
+	Partial          bool   // the last execute said "partial"; the PASS review then sets it from its remaining list, and the run files a follow-up when true
+	Units            []Unit // plan -> investigate: one session per unit, each sized for about 30 minutes
+	UnitIdx          int
+	CompletedUnits   map[string]bool `json:"completed_units,omitempty"`
+	Handoff          string          // notes earlier units leave for later ones
+	BlockedUnits     int
+	Cost             float64 // known pi usage in USD
+	CostUnknown      int     // sessions without complete native usage
+	RunBudget        float64 // native SM_RUN_LIMIT; 0 disables the run limit
+	Export           string  // prepare -> dispatch: whether the Ghidra export is usable, with its STAMP
+	Base             string
+	Branch           string
+	IssueURL         string
+	JiraKey          string
+	Proposal         *WorkPlan
+	ManagementError  string
 	Comments         string
 	IsRevision       bool            `json:"is_revision,omitempty"`
 	AllowScopeChange bool            `json:"allow_scope_change,omitempty"`
@@ -427,7 +427,7 @@ func tail(s string, n int) string {
 // Stats is one agent session's measurements, appended as a JSON line to SM_STATS
 // (default stats.jsonl under the run history) and echoed in the step log.
 type Stats struct {
-	T             string         `json:"t"`    // when the session ended, so history can be queried by time
+	T             string         `json:"t"` // when the session ended, so history can be queried by time
 	ID            string         `json:"id,omitempty"`
 	RunID         string         `json:"run_id,omitempty"`
 	Attempt       int            `json:"attempt"`
@@ -578,7 +578,7 @@ func prepare(r *Run) Out {
 		}
 		c.Branch = branch
 		if attempt, ok := issueBranchAttempt(branch); ok {
-			r.ID.Attempt = attempt
+			r.SyncAttempt(attempt)
 		}
 		r.AttemptID = branch
 	}
@@ -610,7 +610,7 @@ func prepare(r *Run) Out {
 			// The event keeps only the tail; the full output names the failing test, so keep it in the scratch dir.
 			ev := map[string]any{"event": "prepare", "err": why, "out": tail(failed, 2000)}
 			full := filepath.Join(c.Scratch, "base-check.log")
-			if err := os.WriteFile(full, []byte(whole), 0o644); err != nil {
+			if err := writeFileAtomic(full, []byte(whole), privateFileMode); err != nil {
 				ev["full_out_err"] = err.Error() // a path that was not written would mislead the diagnosis
 			} else {
 				ev["full_out"] = full
@@ -618,8 +618,9 @@ func prepare(r *Run) Out {
 			r.Event(ev)
 			return Fail
 		} else if passed != "" {
-			os.MkdirAll(filepath.Dir(passed), 0o755)
-			os.WriteFile(passed, nil, 0o644)
+			if err := writeFileAtomic(passed, nil, privateFileMode); err != nil {
+				r.Event(map[string]any{"event": "artifact-error", "artifact": "base-passed", "err": err.Error()})
+			}
 		}
 		c.CheckOut = ""
 	}
@@ -744,8 +745,12 @@ func plan(r *Run) Out {
 	untrusted := map[string]string{}
 	if c.IsRevision {
 		extra = " Revision plan: the work is already in the working tree on branch " + c.Branch +
-			". Update objective, points, and files as needed to address the human directives in the human_notes slot. " +
-			"Keep existing PR files in files and add any new files needed."
+			". Update objective, points, and files as needed to address the human directives in the human_notes slot. "
+		if c.AllowScopeChange {
+			extra += "Keep existing PR files in files and add any new files needed."
+		} else {
+			extra += "Scope changes are locked (--allow-scope-change was not set): keep files within the existing PR files; return blocked if another file is required."
+		}
 		if notes := formatHumanNotes(r); notes != "" {
 			untrusted["human_notes"] = notes
 		}
@@ -780,10 +785,26 @@ func plan(r *Run) Out {
 	}
 	files := res.Files
 	if c.IsRevision && len(c.Files) > 0 {
-		combined := make([]string, 0, len(c.Files)+len(res.Files))
-		combined = append(combined, c.Files...)
-		combined = append(combined, res.Files...)
-		files = dedupeStringsKeepOrder(combined)
+		if !c.AllowScopeChange {
+			var widened []string
+			for _, f := range res.Files {
+				if !inScope(f, c.Files) {
+					widened = append(widened, f)
+				}
+			}
+			if len(widened) > 0 {
+				r.Event(map[string]any{"event": "scope-change-refused", "files": widened, "allowed": c.Files})
+				c.rejected = "cannot widen files without --allow-scope-change: " + strings.Join(widened, ", ")
+				c.Feedback = c.rejected
+				return Blocked
+			}
+			files = c.Files
+		} else {
+			combined := make([]string, 0, len(c.Files)+len(res.Files))
+			combined = append(combined, c.Files...)
+			combined = append(combined, res.Files...)
+			files = dedupeStringsKeepOrder(combined)
+		}
 	}
 	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = res.Objective, res.Points, res.PointsDerived, files, res.Verification, res.Units
 	c.Proposal = res.IssuePlan
@@ -841,10 +862,20 @@ func validateUnitGraph(units []Unit) error {
 }
 
 // unitWaves partitions unit indices into dependency waves, preserving ascending plan order within each wave.
+// When any unit sets Parallel: true, Parallel: false units run alone in singleton waves while ready
+// Parallel: true units batch together. When no unit sets Parallel: true, legacy dependency-wave grouping
+// is preserved for backwards compatibility with existing plans and tests.
 func unitWaves(units []Unit) [][]int {
 	n := len(units)
 	if n == 0 {
 		return nil
+	}
+	hasParallelOptIn := false
+	for _, u := range units {
+		if u.Parallel {
+			hasParallelOptIn = true
+			break
+		}
 	}
 	assigned := make([]bool, n)
 	var waves [][]int
@@ -870,6 +901,19 @@ func unitWaves(units []Unit) [][]int {
 		if len(wave) == 0 {
 			break // cycle or unresolved dependency
 		}
+		if hasParallelOptIn && len(wave) > 1 {
+			if !units[wave[0]].Parallel {
+				wave = wave[:1]
+			} else {
+				var par []int
+				for _, idx := range wave {
+					if units[idx].Parallel {
+						par = append(par, idx)
+					}
+				}
+				wave = par
+			}
+		}
 		for _, idx := range wave {
 			assigned[idx] = true
 		}
@@ -878,8 +922,6 @@ func unitWaves(units []Unit) [][]int {
 	}
 	return waves
 }
-
-var unitSlots = newSlots(1)
 
 func unitSlotLimit(p Profile) int {
 	if p.Concurrency > 0 {
@@ -917,7 +959,7 @@ func mergeUnitResults(c *Ctx, results []unitResult) {
 		}
 	}
 	if handoffUpdated && c.Scratch != "" {
-		os.WriteFile(filepath.Join(c.Scratch, "handoff.md"), []byte(c.Handoff), 0o644)
+		_ = writeFileAtomic(filepath.Join(c.Scratch, "handoff.md"), []byte(c.Handoff), privateFileMode)
 	}
 }
 
@@ -971,7 +1013,7 @@ func investigate(r *Run) Out {
 	handoffSnapshot := c.Handoff
 	step := r.Step(Investigate)
 	limit := unitSlotLimit(r.Profile)
-	unitSlots.resize(limit)
+	slots := newSlots(limit)
 
 	items := make([]agentWorkItem, len(runIndices))
 	for wi, idx := range runIndices {
@@ -993,7 +1035,7 @@ func investigate(r *Run) Out {
 				Model:    stepModel(r.Profile, step),
 				Schema:   step.Schema,
 				LimitUSD: r.Profile.SessionLimit,
-				Slots:    unitSlots,
+				Slots:    slots,
 			},
 			Input: &in,
 		}
@@ -1196,25 +1238,38 @@ func reviewDiff(diff, stat string) string {
 		"Read every file's diff yourself with `git diff --cached -- <path>` before you judge.", len(diff), maxDiff, stat)
 }
 
-// worktreePaths lists every tracked, staged or untracked path that differs from HEAD.
-func worktreePaths(c *Ctx) (map[string]bool, error) {
+// parsePorcelainZ extracts every affected path from `git status --porcelain=v1 -z` output,
+// including both destination and source paths for rename (R) and copy (C) entries.
+func parsePorcelainZ(out string) map[string]bool {
 	paths := map[string]bool{}
-	for _, args := range [][]string{
-		{"diff", "--name-only", "-z"},
-		{"diff", "--cached", "--name-only", "-z"},
-		{"ls-files", "--others", "--exclude-standard", "-z"},
-	} {
-		out, err := gitOutput(c.Repo, args...)
-		if err != nil {
-			return paths, fmt.Errorf("git %s: %s", strings.Join(args, " "), tail(out, 200))
+	fields := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if len(entry) < 4 {
+			continue
 		}
-		for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
-			if p != "" {
-				paths[p] = true
+		x, y := entry[0], entry[1]
+		path := entry[3:]
+		if path != "" {
+			paths[path] = true
+		}
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+			if i < len(fields) && fields[i] != "" {
+				paths[fields[i]] = true
 			}
 		}
 	}
-	return paths, nil
+	return paths
+}
+
+// worktreePaths lists every tracked, staged or untracked path that differs from HEAD.
+func worktreePaths(c *Ctx) (map[string]bool, error) {
+	out, err := gitOutput(c.Repo, "status", "--porcelain=v1", "-z", "-unormal")
+	if err != nil {
+		return map[string]bool{}, fmt.Errorf("git status --porcelain=v1 -z -unormal: %s", tail(out, 200))
+	}
+	return parsePorcelainZ(out), nil
 }
 
 // restorePaths reverts tracked paths to the index and removes untracked paths.
@@ -1385,12 +1440,35 @@ func check(r *Run) Out {
 		clearPins()
 		return Fail
 	}
-	if _, err := r.Sh(c.Repo, "git", "diff", "--quiet"); err != nil {
+	statusOut, statusErr := gitOutput(c.Repo, "status", "--porcelain=v1", "-z", "-unormal")
+	if statusErr != nil {
+		c.Feedback = "cannot inspect worktree after checks: " + tail(statusOut, 500)
+		clearPins()
+		return Fail
+	}
+	dirty, untracked := false, false
+	statusFields := strings.Split(strings.TrimSuffix(statusOut, "\x00"), "\x00")
+	for i := 0; i < len(statusFields); i++ {
+		entry := statusFields[i]
+		if len(entry) < 4 {
+			continue
+		}
+		x, y := entry[0], entry[1]
+		if x == '?' && y == '?' {
+			untracked = true
+		} else if y != ' ' {
+			dirty = true
+		}
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+		}
+	}
+	if dirty {
 		c.Feedback = "checks changed the worktree; review and stage the intended changes before retrying"
 		clearPins()
 		return Fail
 	}
-	if out, err := r.Sh(c.Repo, "git", "ls-files", "--others", "--exclude-standard", "-z"); err != nil || out != "" {
+	if untracked {
 		c.Feedback = "checks left untracked files; review them or put check outputs outside the worktree"
 		clearPins()
 		return Fail
@@ -1422,8 +1500,8 @@ func check(r *Run) Out {
 		}
 		artifactPath := strings.TrimRight(visibleBase, "/\\") + "/" + relPath
 		c.Diff = fmt.Sprintf("DIFF ARTIFACT: the staged diff is %d bytes (over the %d-byte inline limit).\n"+
-			"Read the full diff at %s and verify its SHA-256 (%s) before you judge.\nChanged files:\n%s",
-			len(diff), maxDiff, artifactPath, diffHash, stat)
+			"Read the full diff at %s before you judge.\nChanged files:\n%s",
+			len(diff), maxDiff, artifactPath, stat)
 		r.Event(map[string]any{"event": "diff-not-inlined", "bytes": len(diff), "diff_artifact": diffArtifact, "diff_hash": diffHash})
 	}
 	_ = r.UpdateRecord(func(rec *RunRecord) {
@@ -1460,7 +1538,9 @@ func saveCtx(r *Run) {
 	if r == nil || r.Ctx == nil {
 		return
 	}
-	_ = saveCtxAtomic(r.scratchDir, r.Ctx)
+	if err := saveCtxAtomic(r.scratchDir, r.Ctx); err != nil {
+		r.Event(map[string]any{"event": "artifact-error", "artifact": "ctx.json", "err": err.Error()})
+	}
 }
 
 func isGitRepo(dir string) bool {
@@ -1589,7 +1669,6 @@ func resume(r *Run, from string) (State, error) {
 
 func run(r *Run, s State) Exit {
 	c := r.Ctx
-	r.Visits = [numStates]int{}
 	for {
 		if r.Root.Err() != nil {
 			return Stopped
@@ -1635,13 +1714,15 @@ func run(r *Run, s State) Exit {
 			"ok":     o != Fail && o != Invalid && o != Timeout && o != OverBudget && o != Cancelled && o != Blocked,
 		})
 		saveCtx(r)
-		_ = r.SaveRecord()
+		if err := r.SaveRecord(); err != nil {
+			r.Event(map[string]any{"event": "artifact-error", "artifact": runRecordFile, "err": err.Error()})
+		}
 		if !contains(r.Step(s).Outs, o) {
 			panic(fmt.Sprintf("step %v returned undeclared out %v", s, o))
 		}
 		snap = r.Budget.Snapshot()
 		r.Event(map[string]any{"state": r.Step(s).Name, "out": o.String(), "visit": r.Visits[s],
-			"usage": snap.Spent, "usage_unit": r.Profile.unit(), "provider": r.Profile.Provider, "usage_unknown": snap.Tainted})
+			"usage": snap.Spent, "cost_usd": snap.Spent, "usage_unit": r.Profile.unit(), "provider": r.Profile.Provider, "usage_unknown": snap.Tainted})
 		n := next(s, o, r.Visits)
 		if o == More {
 			r.Visits[s] = 0 // invalid-output retries count per unit
@@ -1727,7 +1808,11 @@ func runMain(sb SandboxConfig) {
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(args) == 4 && args[0] == "diagnose" { // agent-sm diagnose DIR REPO EXIT: the page's auditor, run by serve
-		if _, err := auditRun(rootCtx, args[1], args[2], args[3], prof, sb); err != nil {
+		diagProf, perr := loadRunProfile(args[1])
+		if perr != nil {
+			diagProf = prof
+		}
+		if _, err := auditRun(rootCtx, args[1], args[2], args[3], diagProf, sb); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -1906,9 +1991,10 @@ func runMain(sb SandboxConfig) {
 		fmt.Fprintln(os.Stderr, "usage: agent-sm <repo-dir> <issue-number> [--from <state> [--stop-after <state>] [--confirm|--dry-run]] | agent-sm stats|allow [file] | agent-sm serve [--repo DIR] [issue] [addr]  (SM_PUBLISH=pr|merge to push, open PRs, merge)")
 		os.Exit(2)
 	}
-	n, err := strconv.Atoi(os.Args[2])
-	if err != nil || n <= 0 {
-		fmt.Fprintln(os.Stderr, "issue number must be a positive integer")
+	ref, err := ParseIssueRef(os.Args[2])
+	n, isGH := ref.GitHubNumber()
+	if err != nil || !isGH || n <= 0 {
+		fmt.Fprintln(os.Stderr, "issue must be a positive GitHub issue number (e.g. 42 or github:42)")
 		os.Exit(2)
 	}
 	level := os.Getenv("SM_PUBLISH")
@@ -1936,6 +2022,7 @@ func runMain(sb SandboxConfig) {
 		}
 	}
 	scratch := os.Getenv("SM_SCRATCH")
+	explicitScratch := scratch != ""
 	if scratch == "" {
 		scratch = runScratch(runID)
 	}
@@ -1969,6 +2056,7 @@ func runMain(sb SandboxConfig) {
 		Stats:                NewStatsWriter(statsFile(), runID),
 		Sandbox:              sb,
 		ScratchDir:           scratch,
+		ExplicitScratch:      explicitScratch,
 		StopAfter:            stopState,
 		HasStopAfter:         hasStop,
 		ResetVisits:          os.Getenv("SM_REPLAY_RESET_VISITS") == "1",
@@ -1986,7 +2074,9 @@ func runMain(sb SandboxConfig) {
 			os.Exit(2)
 		}
 	}()
-	_ = saveRunProfile(scratch, prof)
+	if err := saveRunProfile(scratch, prof); err != nil {
+		r.Event(map[string]any{"event": "artifact-error", "artifact": runProfileFile, "err": err.Error()})
+	}
 	if _, err := ensurePromptManifest(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -2018,11 +2108,13 @@ func runMain(sb SandboxConfig) {
 		r.Event(map[string]any{"event": "resume", "from": from, "stop_after": stopAfter, "idempotency_key": idempotencyKey})
 	}
 	exit := run(r, start)
-	followUp(r, exit)
+	if !r.HasStopAfter {
+		followUp(r, exit)
+	}
 	if err := writeSessionMarkdown(r, exit, time.Now().UTC()); err != nil {
 		r.Event(map[string]any{"event": "session-md-error", "err": err.Error()})
 	}
-	if prof.Management.Mode == "service" && exit != Ready {
+	if !r.HasStopAfter && prof.Management.Mode == "service" && exit != Ready {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		m, err := newManager(ctx, c.Repo, prof)
 		if err == nil {
@@ -2034,11 +2126,13 @@ func runMain(sb SandboxConfig) {
 		}
 		cancel()
 	}
-	if prof.Management.Mode == "service" && exit != Stopped {
+	if !r.HasStopAfter && prof.Management.Mode == "service" && exit != Stopped {
 		manageRun(r, false, 0, fmt.Sprintf("Coding outcome: %s\n%s\n%s\n\nPoints:\n%s\n\nEvidence:\n%s", exit, c.Summary, c.Verdict, strings.Join(c.Points, "\n"), c.Evidence), true)
 	}
 	stopGhidra(r)
-	cleanupWorktree(r)
+	if !r.HasStopAfter {
+		cleanupWorktree(r)
+	}
 	management := ""
 	if prof.Management.Mode == "service" {
 		management = "aligned"
@@ -2047,7 +2141,7 @@ func runMain(sb SandboxConfig) {
 		}
 	}
 	snap := r.Budget.Snapshot()
-	r.Event(map[string]any{"exit": string(exit), "management": management, "management_error": c.ManagementError, "provider": prof.Provider, "usage": snap.Spent, "usage_unit": prof.unit(), "sessions_with_unknown_cost": snap.Unknown})
+	r.Event(map[string]any{"exit": string(exit), "management": management, "management_error": c.ManagementError, "provider": prof.Provider, "usage": snap.Spent, "cost_usd": snap.Spent, "usage_unit": prof.unit(), "sessions_with_unknown_cost": snap.Unknown})
 	fmt.Println(exit)
 	if c.ManagementError != "" {
 		fmt.Fprintln(os.Stderr, "Synchronization incomplete: "+c.ManagementError)

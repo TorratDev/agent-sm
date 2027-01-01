@@ -235,6 +235,36 @@ func NewEventWriter(path string, id RunID, stderr io.Writer, appendMode bool) (*
 	return w, nil
 }
 
+// SetRunID updates the RunID stamped onto subsequent events and optionally redirects output to newPath.
+func (w *EventWriter) SetRunID(id RunID, newPath string) error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.runID = id
+	if newPath == "" || (w.path != "" && filepath.Clean(newPath) == filepath.Clean(w.path)) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(newPath), privateDirMode); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, privateFileMode)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(privateFileMode); err != nil {
+		f.Close()
+		return err
+	}
+	if w.file != nil {
+		_ = w.file.Close()
+	}
+	w.file = f
+	w.path = newPath
+	return nil
+}
+
 // Emit stamps timestamp and RunID identity on kv and writes one JSON line atomically under lock.
 func (w *EventWriter) Emit(kv map[string]any) error {
 	if w == nil {
@@ -245,14 +275,14 @@ func (w *EventWriter) Emit(kv map[string]any) error {
 		cp[k] = v
 	}
 	cp["t"] = time.Now().UTC().Format(time.RFC3339Nano)
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.runID.Issue > 0 || w.runID.Repo != "" {
 		cp["run_id"] = w.runID.String()
 		cp["repo"] = w.runID.Repo
 		cp["issue"] = w.runID.Issue
 		cp["attempt"] = w.runID.Attempt
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.manifestHash != "" {
 		cp["manifest_hash"] = w.manifestHash
 	}
@@ -299,6 +329,16 @@ func NewStatsWriter(path string, id RunID) *StatsWriter {
 	return &StatsWriter{path: path, runID: id}
 }
 
+// SetRunID updates the RunID stamped onto subsequent stats records.
+func (w *StatsWriter) SetRunID(id RunID) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.runID = id
+	w.mu.Unlock()
+}
+
 // Write stamps timestamp and RunID fields on st and appends one line to the stats file.
 func (w *StatsWriter) Write(st *Stats) error {
 	if w == nil || w.path == "" || st == nil {
@@ -309,6 +349,8 @@ func (w *StatsWriter) Write(st *Stats) error {
 	if cp.Worker == "" {
 		cp.Worker = workerLabel()
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.runID.Issue > 0 || w.runID.Repo != "" {
 		cp.RunID = w.runID.String()
 		cp.Attempt = w.runID.Attempt
@@ -323,8 +365,6 @@ func (w *StatsWriter) Write(st *Stats) error {
 	if err != nil {
 		return err
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	return appendPrivateLine(w.path, append(b, '\n'))
 }
 
@@ -369,15 +409,16 @@ func defaultSteps() *StepTable {
 
 // RunOptions configures optional dependencies when constructing a Run.
 type RunOptions struct {
-	Ctx          *Ctx
-	Events       *EventWriter
-	Stats        *StatsWriter
-	Budget       *Budget
-	Steps        *StepTable
-	Sandbox      SandboxConfig
-	Record       *RunRecord
-	AttemptID    string
+	Ctx                  *Ctx
+	Events               *EventWriter
+	Stats                *StatsWriter
+	Budget               *Budget
+	Steps                *StepTable
+	Sandbox              SandboxConfig
+	Record               *RunRecord
+	AttemptID            string
 	ScratchDir           string
+	ExplicitScratch      bool
 	AgentScratch         string
 	Rounds               int
 	StopAfter            State
@@ -411,12 +452,13 @@ type Run struct {
 	ResetVisits          bool
 	ExpectedManifestHash string
 	ExpectedTreeHash     string
-	scratchDir       string
-	agentScratch     string
-	unitScratchMu    sync.Mutex
-	unitScratch      map[string]string
-	distillBundle    string
-	sessionSequencer atomic.Uint64
+	scratchDir           string
+	explicitScratch      bool
+	agentScratch         string
+	unitScratchMu        sync.Mutex
+	unitScratch          map[string]string
+	distillBundle        string
+	sessionSequencer     atomic.Uint64
 }
 
 // NewRun constructs an isolated Run for id and profile.
@@ -480,17 +522,17 @@ func NewRun(id RunID, p Profile, root context.Context, opts RunOptions) (*Run, e
 		}
 	}
 	runObj := &Run{
-		ID:           id,
-		AttemptID:    attemptID,
-		Profile:      p,
-		Ctx:          c,
-		Root:         root,
-		Events:       opts.Events,
-		Stats:        opts.Stats,
-		Budget:       b,
-		Rounds:       rounds,
-		Steps:        st,
-		Sandbox:      opts.Sandbox,
+		ID:                   id,
+		AttemptID:            attemptID,
+		Profile:              p,
+		Ctx:                  c,
+		Root:                 root,
+		Events:               opts.Events,
+		Stats:                opts.Stats,
+		Budget:               b,
+		Rounds:               rounds,
+		Steps:                st,
+		Sandbox:              opts.Sandbox,
 		Record:               rec,
 		StopAfter:            opts.StopAfter,
 		HasStopAfter:         opts.HasStopAfter,
@@ -498,8 +540,9 @@ func NewRun(id RunID, p Profile, root context.Context, opts RunOptions) (*Run, e
 		ExpectedManifestHash: opts.ExpectedManifestHash,
 		ExpectedTreeHash:     opts.ExpectedTreeHash,
 		scratchDir:           scratchDir,
-		agentScratch: agentScratch,
-		unitScratch:  map[string]string{},
+		explicitScratch:      opts.ExplicitScratch,
+		agentScratch:         agentScratch,
+		unitScratch:          map[string]string{},
 	}
 	runObj.Telemetry = newTracer(runObj)
 	return runObj, nil
@@ -605,6 +648,77 @@ func (r *Run) UpdateRecord(fn func(*RunRecord)) error {
 	}
 	r.recordMu.Unlock()
 	return err
+}
+
+// SyncAttempt updates RunID, RunRecord, Telemetry, EventWriter, StatsWriter, and (when scratch
+// was not explicitly overridden and attempt transitions from 0 to >0) the scratch directory paths.
+func (r *Run) SyncAttempt(attempt int) {
+	if r == nil || attempt < 0 {
+		return
+	}
+	oldID := r.ID
+	if attempt == oldID.Attempt {
+		return
+	}
+	newID := oldID
+	newID.Attempt = attempt
+	r.ID = newID
+	newRunID := newID.String()
+
+	r.recordMu.Lock()
+	if r.Record != nil {
+		r.Record.RunID = newRunID
+		r.Record.Attempt = attempt
+	}
+	r.recordMu.Unlock()
+
+	if r.Telemetry != nil {
+		r.Telemetry.mu.Lock()
+		r.Telemetry.runID = newRunID
+		r.Telemetry.attempt = attempt
+		r.Telemetry.mu.Unlock()
+	}
+
+	var newEvPath string
+	if !r.explicitScratch && oldID.Attempt == 0 && attempt > 0 {
+		oldScratch := r.scratchDir
+		newScratch := runScratch(newID)
+		if err := os.MkdirAll(newScratch, privateDirMode); err == nil {
+			r.scratchDir = newScratch
+			if r.agentScratch == "" || filepath.Clean(r.agentScratch) == filepath.Clean(filepath.Join(oldScratch, "scratch")) {
+				r.agentScratch = filepath.Join(newScratch, "scratch")
+			}
+			if r.Ctx != nil {
+				r.Ctx.Scratch = newScratch
+			}
+			if r.Events != nil {
+				r.Events.mu.Lock()
+				curEv := r.Events.path
+				r.Events.mu.Unlock()
+				if curEv != "" && filepath.Clean(curEv) == filepath.Clean(filepath.Join(oldScratch, "events.jsonl")) {
+					newEvPath = filepath.Join(newScratch, "events.jsonl")
+				}
+			}
+			if err := saveRunProfile(newScratch, r.Profile); err != nil {
+				r.Event(map[string]any{"event": "artifact-error", "artifact": runProfileFile, "err": err.Error()})
+			}
+			if srcManifest, err := os.ReadFile(filepath.Join(oldScratch, "manifest.json")); err == nil {
+				if err := writeFileAtomic(filepath.Join(newScratch, "manifest.json"), srcManifest, privateFileMode); err != nil {
+					r.Event(map[string]any{"event": "artifact-error", "artifact": "manifest.json", "err": err.Error()})
+				}
+			}
+		} else {
+			r.Event(map[string]any{"event": "artifact-error", "artifact": "scratch-dir", "err": err.Error()})
+		}
+	}
+	if r.Events != nil {
+		if err := r.Events.SetRunID(newID, newEvPath); err != nil {
+			r.Event(map[string]any{"event": "artifact-error", "artifact": "events.jsonl", "err": err.Error()})
+		}
+	}
+	if r.Stats != nil {
+		r.Stats.SetRunID(newID)
+	}
 }
 
 // Sh executes a host command with this Run's service-mode environment and root context.

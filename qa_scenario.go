@@ -225,6 +225,7 @@ func qaContainerArgs(scenario QAScenario, repo, artifactDir, containerName strin
 	if strings.TrimSpace(containerName) == "" {
 		containerName = "agent-sm-qa-" + rand.Text()
 	}
+	netMode := scenario.effectiveNetworkMode()
 	args := []string{
 		"run", "--rm", "--init",
 		"--name", containerName,
@@ -232,15 +233,19 @@ func qaContainerArgs(scenario QAScenario, repo, artifactDir, containerName strin
 		"--security-opt=no-new-privileges",
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
-		"--network=none",
-		"-v", repo + ":/work:ro",
-		"-w", "/work",
-		"-v", artifactDir + ":/qa-artifacts:rw",
-		"-e", "QA_SCENARIO_NAME=" + scenario.Name,
-		"-e", "QA_TARGET_URL=" + scenario.TargetURL,
-		"-e", "QA_ARTIFACT_DIR=/qa-artifacts",
 	}
-	if scenario.effectiveNetworkMode() == "proxy-allowlist" {
+	if netMode == "none" || netMode == "closed" {
+		args = append(args, "--network=none")
+	}
+	args = append(args,
+		"-v", repo+":/work:ro",
+		"-w", "/work",
+		"-v", artifactDir+":/qa-artifacts:rw",
+		"-e", "QA_SCENARIO_NAME="+scenario.Name,
+		"-e", "QA_TARGET_URL="+scenario.TargetURL,
+		"-e", "QA_ARTIFACT_DIR=/qa-artifacts",
+	)
+	if netMode == "proxy-allowlist" {
 		if scenario.ProxyURL != "" {
 			args = append(args, "-e", "HTTP_PROXY="+scenario.ProxyURL, "-e", "HTTPS_PROXY="+scenario.ProxyURL)
 		}
@@ -261,8 +266,64 @@ func buildQAContainerScript(s QAScenario) string {
 		b.WriteString(s.StartCmd)
 		b.WriteString(" &\nSERVER_PID=$!\ntrap 'kill $SERVER_PID 2>/dev/null || true' EXIT\n")
 	}
-	b.WriteString("exec agent-sm-qa-driver\n")
+	b.WriteString("if command -v agent-sm-qa-driver >/dev/null 2>&1; then\n  exec agent-sm-qa-driver\nelse\n  echo \"agent-sm-qa-driver not installed in QA image\" >&2\n  exit 127\nfi\n")
 	return b.String()
+}
+
+type qaDriverResults struct {
+	StatusCode int             `json:"status_code"`
+	Body       string          `json:"body"`
+	ExitCode   int             `json:"exit_code"`
+	Elements   map[string]bool `json:"elements"`
+}
+
+func finalizeQAScenarioResult(scenario QAScenario, artifactDir string, output []byte, runErr error, durationMS int64) (QAScenarioResult, error) {
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+	drv := qaDriverResults{
+		Body:     string(output),
+		ExitCode: exitCode,
+	}
+	if b, err := os.ReadFile(filepath.Join(artifactDir, "results.json")); err == nil {
+		var parsed qaDriverResults
+		if json.Unmarshal(b, &parsed) == nil {
+			drv = parsed
+		}
+	}
+	assertions, assertionsPassed := evaluateDeterministicAssertions(scenario.Assertions, drv.StatusCode, drv.Body, drv.ExitCode, drv.Elements)
+
+	res := QAScenarioResult{
+		Scenario:           scenario.Name,
+		VisualAdvisoryOnly: true,
+		NetworkMode:        scenario.effectiveNetworkMode(),
+		ContainerImage:     scenario.effectiveImage(),
+		DurationMS:         durationMS,
+		Assertions:         assertions,
+	}
+	traceArt, traceErr := captureQAArtifact("trace", "container.log", filepath.Join(artifactDir, "container.log"), output, scenario.effectiveMaxArtifactBytes(), scenario.RedactPatterns)
+	if traceErr == nil {
+		res.Artifacts = append(res.Artifacts, traceArt)
+	}
+	if runErr != nil {
+		res.Passed = false
+		res.Err = runErr.Error()
+		res.Summary = fmt.Sprintf("QA scenario %s failed in container: %v", scenario.Name, runErr)
+		return res, runErr
+	}
+	res.Passed = assertionsPassed
+	if assertionsPassed {
+		res.Summary = fmt.Sprintf("QA scenario %s passed (%d assertions)", scenario.Name, len(scenario.Assertions))
+	} else {
+		res.Summary = fmt.Sprintf("QA scenario %s failed deterministic assertions (%d assertions)", scenario.Name, len(scenario.Assertions))
+	}
+	return res, nil
 }
 
 // QAContainerRunner executes a validated QAScenario inside an isolated container runtime.
@@ -300,27 +361,7 @@ func (podmanQAContainerRunner) RunScenario(ctx context.Context, profile Profile,
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err = cmd.Run()
-
-	res := QAScenarioResult{
-		Scenario:           scenario.Name,
-		VisualAdvisoryOnly: true,
-		NetworkMode:        scenario.effectiveNetworkMode(),
-		ContainerImage:     scenario.effectiveImage(),
-		DurationMS:         time.Since(start).Milliseconds(),
-	}
-	traceArt, traceErr := captureQAArtifact("trace", "container.log", filepath.Join(artifactDir, "container.log"), out.Bytes(), scenario.effectiveMaxArtifactBytes(), scenario.RedactPatterns)
-	if traceErr == nil {
-		res.Artifacts = append(res.Artifacts, traceArt)
-	}
-	if err != nil {
-		res.Passed = false
-		res.Err = err.Error()
-		res.Summary = fmt.Sprintf("QA scenario %s failed in container: %v", scenario.Name, err)
-		return res, err
-	}
-	res.Passed = true
-	res.Summary = fmt.Sprintf("QA scenario %s passed (%d assertions)", scenario.Name, len(scenario.Assertions))
-	return res, nil
+	return finalizeQAScenarioResult(scenario, artifactDir, out.Bytes(), err, time.Since(start).Milliseconds())
 }
 
 var defaultSecretPatterns = []*regexp.Regexp{
@@ -451,12 +492,7 @@ func FormatQAEvidenceForReview(results []QAScenarioResult) string {
 	return b.String()
 }
 
-// containerCheckCommand runs a host check command inside a disposable container with zero host/tracker credentials.
-func containerCheckCommand(r *Run, dir, command string, env ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(r.Root, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
-	defer cancel()
-	image := r.effectiveSandbox().imageName()
-	name := "agent-sm-chk-" + rand.Text()
+func containerCheckArgs(dir, image, name, command string, env ...string) []string {
 	args := []string{
 		"run", "--rm", "--init", "--name", name,
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -465,11 +501,33 @@ func containerCheckCommand(r *Run, dir, command string, env ...string) (string, 
 		"-w", "/work",
 	}
 	for _, e := range env {
-		if k, _, ok := strings.Cut(e, "="); ok && !strings.Contains(k, "TOKEN") && !strings.Contains(k, "KEY") && !strings.Contains(k, "SECRET") {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok || strings.Contains(k, "TOKEN") || strings.Contains(k, "KEY") || strings.Contains(k, "SECRET") {
+			continue
+		}
+		switch k {
+		case "SM_CHECK_RESULTS":
+			if v != "" {
+				args = append(args, "-v", v+":/check-results:rw", "-e", "SM_CHECK_RESULTS=/check-results")
+			}
+		case "SM_SCRATCH":
+			if v != "" {
+				args = append(args, "-v", v+":/scratch:rw", "-e", "SM_SCRATCH=/scratch")
+			}
+		default:
 			args = append(args, "-e", e)
 		}
 	}
-	args = append(args, image, "sh", "-lc", command)
+	return append(args, image, "sh", "-lc", command)
+}
+
+// containerCheckCommand runs a host check command inside a disposable container with zero host/tracker credentials.
+func containerCheckCommand(r *Run, dir, command string, env ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(r.Root, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
+	defer cancel()
+	image := r.effectiveSandbox().imageName()
+	name := "agent-sm-chk-" + rand.Text()
+	args := containerCheckArgs(dir, image, name, command, env...)
 	cmd := process(ctx, dir, "podman", args...)
 	cmd.Env = qaSandboxEnv(r.Profile)
 	kill := cmd.Cancel

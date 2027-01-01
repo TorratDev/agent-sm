@@ -80,7 +80,7 @@ func (m *manager) register(ctx context.Context, n int, active bool, pr int, prog
 			}
 		}
 		item.Next = time.Time{}
-		return m.save()
+		return m.appendItemUpdate(ctx, key, item)
 	})
 }
 
@@ -414,7 +414,8 @@ func (m *manager) syncOne(ctx context.Context, item *ManagedItem) error {
 
 func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 	store := m.ensureStore()
-	lease, err := store.AcquireLease(ctx, "reconcile", m.effectiveHostID(), 5*time.Minute)
+	leaseTTL := m.effectiveLeaseTTL()
+	lease, err := store.AcquireLease(ctx, "reconcile", m.effectiveHostID(), leaseTTL)
 	if err != nil {
 		return err
 	}
@@ -426,7 +427,7 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 	if err := m.ownership(ctx); err != nil {
 		if saveErr := m.lockedFenced(ctx, lease.FencingToken, func() error {
 			m.state.Error = err.Error()
-			return m.save()
+			return m.appendStateError(ctx, m.state.Error)
 		}); saveErr != nil {
 			return saveErr
 		}
@@ -455,10 +456,30 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 		return err
 	}
 
+	storeNow := func() time.Time {
+		if fs, ok := store.(*fileManagementStore); ok {
+			return fs.clock()
+		}
+		return time.Now()
+	}
+	maybeRenew := func() error {
+		if lease.ExpiresAt.Sub(storeNow()) < leaseTTL/2 {
+			renewed, rerr := store.RenewLease(ctx, lease, leaseTTL)
+			if rerr != nil {
+				return rerr
+			}
+			lease = renewed
+		}
+		return nil
+	}
+
 	// Phase 3: perform network sync per item without holding the global file lock,
-	// then commit each item's state under a short fenced lock.
+	// renewing the lease as needed and committing each item under a short fenced lock.
 	var failures []string
 	for _, target := range targets {
+		if err := maybeRenew(); err != nil {
+			return err
+		}
 		itemCopy := target.item
 		syncErr := m.syncOne(ctx, &itemCopy)
 		if syncErr != nil {
@@ -476,21 +497,12 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 			itemCopy.Next = time.Now().Add(time.Minute)
 		}
 
+		if err := maybeRenew(); err != nil {
+			return err
+		}
 		if commitErr := m.lockedFenced(ctx, lease.FencingToken, func() error {
 			m.state.Items[target.key] = &itemCopy
-			if payload, merr := json.Marshal(itemCopy); merr == nil {
-				m.opSeq++
-				if aerr := store.AppendOp(ctx, ManagementLogEntry{
-					Seq:          m.opSeq,
-					FencingToken: lease.FencingToken,
-					Kind:         "item-update",
-					ItemKey:      target.key,
-					Payload:      payload,
-				}); aerr != nil {
-					return aerr
-				}
-			}
-			return m.save()
+			return m.appendItemUpdate(ctx, target.key, &itemCopy)
 		}); commitErr != nil {
 			return commitErr
 		}
@@ -516,10 +528,7 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 		}
 		m.state.Error = strings.Join(pending, "; ")
 		finalErrMsg = m.state.Error
-		if len(failures) > 0 || (only == 0 && len(pending) > 0) {
-			return m.save()
-		}
-		return m.save()
+		return m.appendStateError(ctx, m.state.Error)
 	}); err != nil {
 		return err
 	}
@@ -584,8 +593,17 @@ func (m *manager) pendingFor(n int) bool {
 }
 
 func (m *manager) resume(ctx context.Context) error {
+	store := m.ensureStore()
+	lease, err := store.AcquireLease(ctx, "resume", m.effectiveHostID(), m.effectiveLeaseTTL())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = store.ReleaseLease(context.Background(), lease)
+	}()
+
 	var digests []string
-	if err := m.locked(ctx, func() error {
+	if err := m.lockedFenced(ctx, lease.FencingToken, func() error {
 		for digest, p := range m.state.Previews {
 			if p.Started && !p.Complete && !p.Cancelled && !time.Now().Before(p.Next) {
 				digests = append(digests, digest)
@@ -597,10 +615,13 @@ func (m *manager) resume(ctx context.Context) error {
 	}
 	var failures []string
 	for _, digest := range digests {
-		if err := m.apply(ctx, digest); err != nil {
+		if err := m.applyFenced(ctx, digest, lease); err != nil {
 			failures = append(failures, err.Error())
-			if saveErr := m.locked(ctx, func() error {
+			if saveErr := m.lockedFenced(ctx, lease.FencingToken, func() error {
 				p := m.state.Previews[digest]
+				if p == nil {
+					return nil
+				}
 				p.Error, p.Attempts = err.Error(), p.Attempts+1
 				delay := time.Minute * time.Duration(1<<min(p.Attempts, 8))
 				var limit retryError
@@ -608,7 +629,7 @@ func (m *manager) resume(ctx context.Context) error {
 					delay = max(delay, limit.after)
 				}
 				p.Next = time.Now().Add(delay)
-				return m.save()
+				return m.appendPreviewUpdate(ctx, p)
 			}); saveErr != nil {
 				return saveErr
 			}
@@ -622,11 +643,13 @@ func (m *manager) resume(ctx context.Context) error {
 
 func (m *manager) deactivate(ctx context.Context, n int, outcome string) error {
 	return m.locked(ctx, func() error {
-		if item := m.state.Items[strconv.Itoa(n)]; item != nil {
+		key := strconv.Itoa(n)
+		if item := m.state.Items[key]; item != nil {
 			item.Active = false
 			item.AssignmentPaused = true
 			item.Progress = "Coding outcome: " + outcome
+			return m.appendItemUpdate(ctx, key, item)
 		}
-		return m.save()
+		return nil
 	})
 }

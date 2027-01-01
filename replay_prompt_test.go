@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStepEffectsClassified(t *testing.T) {
@@ -28,7 +30,7 @@ func TestStepEffectsClassified(t *testing.T) {
 		t.Fatalf("workspace agent steps misclassified: execute=%s resolve=%s",
 			steps[Execute].Effects, steps[Resolve].Effects)
 	}
-	if steps[Publish].Effects != (EffectWorkspace|EffectTrackerPublish) {
+	if steps[Publish].Effects != (EffectWorkspace | EffectTrackerPublish) {
 		t.Fatalf("Publish effects = %s, want Workspace|TrackerPublish", steps[Publish].Effects)
 	}
 }
@@ -112,9 +114,20 @@ func TestReplayDryRunDefaultConfirmationAndStaleHashes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	notesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(notesDir, "planner.md"), []byte("FROZEN_PLANNER_NOTE_XYZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prof := defaultProfile("pi")
+	prof.NotesDir = notesDir
+	if err := saveRunProfile(dir, prof); err != nil {
+		t.Fatal(err)
+	}
+
 	runner := &Runner{repo: repo, slots: newSlots(1)}
 	mux := http.NewServeMux()
-	registerRunAPI(mux, root, nil, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return true })
+	allowed := normalizeRoots([]string{repo})
+	registerRunAPI(mux, root, nil, prof, allowed, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return true })
 
 	postReplay := func(payload map[string]any) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(payload)
@@ -148,7 +161,7 @@ func TestReplayDryRunDefaultConfirmationAndStaleHashes(t *testing.T) {
 		t.Fatalf("stale tree hash status = %d, want 409: %s", w.Code, w.Body.String())
 	}
 
-	// 4. Default dry-run preview for agent/workspace steps.
+	// 4. Default dry-run preview for agent/workspace steps includes frozen Notes.
 	w := postReplay(map[string]any{
 		"start_state":            "plan",
 		"expected_manifest_hash": m.ManifestHash,
@@ -165,8 +178,12 @@ func TestReplayDryRunDefaultConfirmationAndStaleHashes(t *testing.T) {
 	if dryResp["dry_run"] != true || dryResp["stop_after_state"] != "plan" {
 		t.Fatalf("unexpected dry-run response: %+v", dryResp)
 	}
-	if _, ok := dryResp["prompt_preview"]; !ok {
+	preview, ok := dryResp["prompt_preview"].(map[string]any)
+	if !ok {
 		t.Fatalf("expected prompt_preview in dry-run response")
+	}
+	if usr, _ := preview["user"].(string); !strings.Contains(usr, "FROZEN_PLANNER_NOTE_XYZ") {
+		t.Fatalf("expected frozen planner notes in prompt_preview.user, got: %s", usr)
 	}
 
 	// 5. Write/publish step with dry_run=false requires confirm=true and idempotency_key.
@@ -184,6 +201,19 @@ func TestReplayDryRunDefaultConfirmationAndStaleHashes(t *testing.T) {
 	}); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing idempotency_key status = %d, want 400", w.Code)
 	}
+
+	// 6. Worktree outside allowedRoots is rejected with 403 Forbidden.
+	outsideWT := t.TempDir()
+	testGit(t, outsideWT, "init", "-q", "-b", "main")
+	if w := postReplay(map[string]any{
+		"start_state":     "execute",
+		"dry_run":         dryFalse,
+		"confirm":         true,
+		"idempotency_key": "outside-wt-1",
+		"worktree":        outsideWT,
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("outside worktree status = %d, want 403: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestReplayPreventsConcurrentWorktreeLock(t *testing.T) {
@@ -192,7 +222,8 @@ func TestReplayPreventsConcurrentWorktreeLock(t *testing.T) {
 	id := RunID{Repo: repo, Issue: 21, Attempt: 1}
 	dir := setupTestRunDir(t, root, id, nil, "gave-up")
 
-	wt := filepath.Join(t.TempDir(), "21-sm-1")
+	wtRoot := t.TempDir()
+	wt := filepath.Join(wtRoot, "21-sm-1")
 	if err := os.MkdirAll(wt, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +251,8 @@ func TestReplayPreventsConcurrentWorktreeLock(t *testing.T) {
 	runner.Enqueue([]Job{{Issue: 21, Repo: repo, Worktree: wt, PR: "121"}})
 
 	mux := http.NewServeMux()
-	registerRunAPI(mux, root, nil, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return true })
+	allowed := normalizeRoots([]string{repo, wtRoot})
+	registerRunAPI(mux, root, nil, defaultProfile("pi"), allowed, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return true })
 
 	b, _ := json.Marshal(map[string]any{
 		"start_state":     "execute",
@@ -233,6 +265,37 @@ func TestReplayPreventsConcurrentWorktreeLock(t *testing.T) {
 	mux.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("concurrent worktree replay status = %d, want 409: %s", w.Code, w.Body.String())
+	}
+
+	// Verify EnqueueReplayIfUnlocked directly rejects conflicting jobs and accepts non-conflicting ones.
+	if runner.EnqueueReplayIfUnlocked(Job{Issue: 21, Repo: repo, Worktree: wt}, repo, 21, wt, "121", id.String()) {
+		t.Fatal("EnqueueReplayIfUnlocked accepted conflicting job")
+	}
+}
+
+func TestReplayIdempotencyPruning(t *testing.T) {
+	replayIdempotencyMu.Lock()
+	orig := replayIdempotencyCache
+	replayIdempotencyCache = map[string]replayIdempotencyEntry{}
+	defer func() {
+		replayIdempotencyCache = orig
+		replayIdempotencyMu.Unlock()
+	}()
+
+	now := time.Now()
+	replayIdempotencyCache["expired"] = replayIdempotencyEntry{CreatedAt: now.Add(-25 * time.Hour)}
+	for i := 0; i < replayIdempotencyMaxEntries+5; i++ {
+		replayIdempotencyCache[fmt.Sprintf("k-%d", i)] = replayIdempotencyEntry{CreatedAt: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	pruneReplayIdempotencyLocked(now)
+	if _, exists := replayIdempotencyCache["expired"]; exists {
+		t.Fatal("expired entry was not pruned")
+	}
+	if len(replayIdempotencyCache) >= replayIdempotencyMaxEntries {
+		t.Fatalf("expected < %d entries after prune, got %d", replayIdempotencyMaxEntries, len(replayIdempotencyCache))
+	}
+	if _, exists := replayIdempotencyCache["k-0"]; exists {
+		t.Fatal("oldest entry was not evicted")
 	}
 }
 

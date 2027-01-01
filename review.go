@@ -349,7 +349,12 @@ func reviewPanel(r *Run) Out {
 	agg := aggregateReview(outcomes, quorum, c.Partial)
 	var reconcileOutcome *ReviewOutcome
 
+	// runAgentTree already seeds r.Ctx.rejected for each panel worker on retry, so do not
+	// append it to extra/in.Preamble here (that would duplicate the notice). Clear it once
+	// the panel reaches a valid non-Invalid decision so stale rejection text never leaks
+	// into reconcile or subsequent steps like Execute.
 	if agg.needsReconcile {
+		c.rejected = ""
 		if rp.ReconcileModel == "" {
 			agg.out = Escalate
 			agg.verdict = "ESCALATE"
@@ -387,20 +392,24 @@ func reviewPanel(r *Run) Out {
 
 	switch agg.out {
 	case Pass:
+		c.rejected = ""
 		c.Partial = len(agg.remaining) > 0
 		if c.Partial {
 			c.Feedback = "- " + strings.Join(agg.remaining, "\n- ")
 		}
 	case Fail:
+		c.rejected = ""
 		c.Feedback = agg.feedback
 		c.LastRevise = agg.feedback
 	case Split:
+		c.rejected = ""
 		c.Feedback = "review (SPLIT):\n- " + strings.Join(agg.reasons, "\n- ")
 	case Invalid:
 		c.rejected = agg.errMsg
 	case OverBudget, Timeout:
 		r.Event(map[string]any{"event": "review-fail-closed", "out": agg.out.String(), "reason": agg.errMsg})
 	case Escalate:
+		c.rejected = ""
 		if agg.errMsg != "" {
 			r.Event(map[string]any{"event": "review-fail-closed", "out": agg.out.String(), "reason": agg.errMsg})
 		}
@@ -479,26 +488,13 @@ type reviewAggregation struct {
 
 func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool) reviewAggregation {
 	var agg reviewAggregation
-	var allNits []ReviewFinding
-	for _, o := range outcomes {
-		allNits = append(allNits, o.Nits...)
-	}
-	agg.nits = dedupeAndSortFindings(allNits)
 
-	// Precedence 1: OverBudget / Timeout / Cancelled / Invalid fail closed.
+	// Precedence 1: OverBudget and Cancelled always fail closed immediately.
 	for _, o := range outcomes {
 		if o.Out == OverBudget.String() {
 			agg.out = OverBudget
 			agg.verdict = OverBudget.String()
 			agg.errMsg = fmt.Sprintf("reviewer %s over budget", o.Reviewer)
-			return agg
-		}
-	}
-	for _, o := range outcomes {
-		if o.Out == Timeout.String() {
-			agg.out = Timeout
-			agg.verdict = Timeout.String()
-			agg.errMsg = fmt.Sprintf("reviewer %s timed out", o.Reviewer)
 			return agg
 		}
 	}
@@ -510,35 +506,63 @@ func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool)
 			return agg
 		}
 	}
-	for _, o := range outcomes {
-		if o.Out != Ok.String() {
-			agg.out = Invalid
-			agg.verdict = Invalid.String()
-			agg.errMsg = o.Err
-			if agg.errMsg == "" {
-				agg.errMsg = fmt.Sprintf("reviewer %s failed (%s)", o.Reviewer, o.Out)
+
+	// Partition into valid (ok) and non-ok (timeout/invalid/other) outcomes.
+	var valid []ReviewOutcome
+	var firstTimeout, firstInvalid *ReviewOutcome
+	for i := range outcomes {
+		o := outcomes[i]
+		if o.Out == Ok.String() {
+			valid = append(valid, o)
+			continue
+		}
+		if o.Out == Timeout.String() {
+			if firstTimeout == nil {
+				firstTimeout = &outcomes[i]
 			}
-			return agg
+		} else if firstInvalid == nil {
+			firstInvalid = &outcomes[i]
 		}
 	}
 
-	// Precedence 2: Quorum check.
-	if len(outcomes) < quorum {
+	// Precedence 2: Quorum check (fail closed with Timeout -> Invalid -> Escalate).
+	if len(valid) < quorum {
+		if firstTimeout != nil {
+			agg.out = Timeout
+			agg.verdict = Timeout.String()
+			agg.errMsg = fmt.Sprintf("reviewer %s timed out", firstTimeout.Reviewer)
+			return agg
+		}
+		if firstInvalid != nil {
+			agg.out = Invalid
+			agg.verdict = Invalid.String()
+			agg.errMsg = firstInvalid.Err
+			if agg.errMsg == "" {
+				agg.errMsg = fmt.Sprintf("reviewer %s failed (%s)", firstInvalid.Reviewer, firstInvalid.Out)
+			}
+			return agg
+		}
 		agg.out = Escalate
 		agg.verdict = "ESCALATE"
-		agg.errMsg = fmt.Sprintf("review below quorum: %d/%d valid", len(outcomes), quorum)
+		agg.errMsg = fmt.Sprintf("review below quorum: %d/%d valid", len(valid), quorum)
 		agg.reasons = []string{agg.errMsg}
 		return agg
 	}
 
+	var allNits []ReviewFinding
+	for _, o := range valid {
+		allNits = append(allNits, o.Nits...)
+	}
+	agg.nits = dedupeAndSortFindings(allNits)
+
 	// Precedence 3: Any ESCALATE -> Escalate.
 	var escalateReasons []string
-	for _, o := range outcomes {
+	for _, o := range valid {
 		if o.Verdict == "ESCALATE" {
 			escalateReasons = append(escalateReasons, o.Reasons...)
 		}
 	}
-	if len(escalateReasons) > 0 || hasVerdict(outcomes, "ESCALATE") {
+	if len(escalateReasons) > 0 || hasVerdict(valid, "ESCALATE") {
 		agg.out = Escalate
 		agg.verdict = "ESCALATE"
 		agg.reasons = dedupeStringsKeepOrder(escalateReasons)
@@ -548,14 +572,14 @@ func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool)
 	// Precedence 4: SPLIT handling (all SPLIT -> Split; mixed SPLIT -> Escalate).
 	splitCount := 0
 	var splitReasons []string
-	for _, o := range outcomes {
+	for _, o := range valid {
 		if o.Verdict == "SPLIT" {
 			splitCount++
 			splitReasons = append(splitReasons, o.Reasons...)
 		}
 	}
 	if splitCount > 0 {
-		if splitCount == len(outcomes) {
+		if splitCount == len(valid) {
 			agg.out = Split
 			agg.verdict = "SPLIT"
 			agg.reasons = dedupeStringsKeepOrder(splitReasons)
@@ -568,9 +592,9 @@ func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool)
 		return agg
 	}
 
-	// Precedence 5: Any REVISE -> Fail (or Escalate if nit-only).
+	// Precedence 5: Any REVISE -> Fail (or reconcile on conflicting fixes for the same blocker).
 	var reviseOutcomes []ReviewOutcome
-	for _, o := range outcomes {
+	for _, o := range valid {
 		if o.Verdict == "REVISE" {
 			reviseOutcomes = append(reviseOutcomes, o)
 		}
@@ -579,34 +603,18 @@ func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool)
 		var allBlockers []ReviewFinding
 		var blockerLines []string
 		var legacyReasons []string
-		sets := make([]map[string]bool, 0, len(reviseOutcomes))
 		for _, o := range reviseOutcomes {
-			if len(o.Findings) == 0 && len(o.Nits) > 0 {
-				agg.out = Escalate
-				agg.verdict = "ESCALATE"
-				agg.errMsg = fmt.Sprintf("reviewer %s returned nit-only REVISE", o.Reviewer)
-				agg.reasons = []string{agg.errMsg}
-				return agg
-			}
-			set := make(map[string]bool, len(o.Findings))
 			for _, f := range o.Findings {
 				allBlockers = append(allBlockers, f)
-				set[canonicalFindingKey(f)] = true
 				blockerLines = append(blockerLines, formatFindingLine(o.Reviewer, o.Lens, f))
 			}
 			if len(o.Findings) == 0 && len(o.Reasons) > 0 {
-				for _, rs := range o.Reasons {
-					legacyReasons = append(legacyReasons, rs)
-					set["reason|"+strings.TrimSpace(rs)] = true
-				}
-			}
-			if len(set) > 0 {
-				sets = append(sets, set)
+				legacyReasons = append(legacyReasons, o.Reasons...)
 			}
 		}
 
 		agg.blockers = dedupeAndSortFindings(allBlockers)
-		if hasConflictingSets(sets) {
+		if hasConflictingBlockers(reviseOutcomes) {
 			agg.needsReconcile = true
 			return agg
 		}
@@ -626,7 +634,7 @@ func aggregateReview(outcomes []ReviewOutcome, quorum int, executorPartial bool)
 
 	// Precedence 6: All PASS.
 	var passReasons, remaining []string
-	for _, o := range outcomes {
+	for _, o := range valid {
 		passReasons = append(passReasons, o.Reasons...)
 		remaining = append(remaining, o.Remaining...)
 	}
@@ -653,19 +661,19 @@ func hasVerdict(outcomes []ReviewOutcome, v string) bool {
 	return false
 }
 
-func hasConflictingSets(sets []map[string]bool) bool {
-	if len(sets) < 2 {
-		return false
-	}
-	first := sets[0]
-	for _, s := range sets[1:] {
-		if len(s) != len(first) {
-			return true
-		}
-		for k := range first {
-			if !s[k] {
+func hasConflictingBlockers(reviseOutcomes []ReviewOutcome) bool {
+	seenFix := make(map[string]string)
+	for _, o := range reviseOutcomes {
+		for _, f := range o.Findings {
+			if f.Severity != "blocker" {
+				continue
+			}
+			key := blockerIdentityKey(f)
+			fix := strings.Join(strings.Fields(strings.TrimSpace(f.Fix)), " ")
+			if prev, exists := seenFix[key]; exists && prev != fix {
 				return true
 			}
+			seenFix[key] = fix
 		}
 	}
 	return false
@@ -674,7 +682,6 @@ func hasConflictingSets(sets []map[string]bool) bool {
 func runReviewReconcile(r *Run, outcomes []ReviewOutcome, inputBlockers []ReviewFinding) (Out, ReviewOutcome, string, []string) {
 	c := r.Ctx
 	var b strings.Builder
-	b.WriteString("Reconcile conflicting REVISE blocker findings from the review panel.\n\n")
 	for _, o := range outcomes {
 		if o.Verdict != "REVISE" {
 			continue
@@ -696,9 +703,10 @@ func runReviewReconcile(r *Run, outcomes []ReviewOutcome, inputBlockers []Review
 		LimitUSD: r.Profile.SessionLimit,
 	}
 	res := runAgentInput(r, spec, PromptInput{
-		State:    Review,
-		Role:     "reviewer-reconcile",
-		Preamble: b.String(),
+		State:     Review,
+		Role:      "reviewer-reconcile",
+		Preamble:  "Reconcile conflicting REVISE blocker findings from the review panel.",
+		Untrusted: map[string]string{"findings": strings.TrimSpace(b.String())},
 	})
 	if r.Budget != nil {
 		snap := r.Budget.Snapshot()

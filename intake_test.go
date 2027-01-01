@@ -34,6 +34,7 @@ func TestIntakeCaptureAuthIdempotencyAndPendingOnly(t *testing.T) {
 
 	lin := newLinearTrackerAdapter(prof.Linear, "lin_test", linearSrv.Client())
 	store := newIntakeStore(t.TempDir(), prof, lin, voiceSrv.Client())
+	store.allowPrivateURL = true
 
 	mux := http.NewServeMux()
 	authed := false
@@ -68,7 +69,7 @@ func TestIntakeCaptureAuthIdempotencyAndPendingOnly(t *testing.T) {
 		t.Fatalf("missing idempotency_key = %d, want 400", rec.Code)
 	}
 
-	// 3. Invalid Linear signature must be rejected when WebhookSecret is set.
+	// 3. Invalid or missing Linear signature must be rejected when WebhookSecret is set.
 	linBody := []byte(`{"source":"linear","idempotency_key":"wh-1","linear_id":"ENG-77"}`)
 	req = httptest.NewRequest(http.MethodPost, "/api/capture", bytes.NewReader(linBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -79,11 +80,20 @@ func TestIntakeCaptureAuthIdempotencyAndPendingOnly(t *testing.T) {
 		t.Fatalf("invalid Linear-Signature = %d, want 403", rec.Code)
 	}
 
+	req = httptest.NewRequest(http.MethodPost, "/api/capture", bytes.NewReader(linBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing Linear-Signature = %d, want 403", rec.Code)
+	}
+
 	// 4. Valid signed Linear intake creates a pending draft proposal and deduplicates replay.
 	mac := hmac.New(sha256.New, []byte("sec-123"))
 	mac.Write(linBody)
 	validSig := hex.EncodeToString(mac.Sum(nil))
 
+	var capturedID string
 	for i := 0; i < 2; i++ {
 		req = httptest.NewRequest(http.MethodPost, "/api/capture", bytes.NewReader(linBody))
 		req.Header.Set("Content-Type", "application/json")
@@ -101,6 +111,7 @@ func TestIntakeCaptureAuthIdempotencyAndPendingOnly(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &prop); err != nil {
 			t.Fatalf("decode proposal: %v", err)
 		}
+		capturedID = prop.ID
 		if prop.Status != intakeProposalPending || !prop.RequiresHuman {
 			t.Fatalf("proposal must require human confirmation: %+v", prop)
 		}
@@ -142,12 +153,97 @@ func TestIntakeCaptureAuthIdempotencyAndPendingOnly(t *testing.T) {
 		}
 	}
 
+	// 6. POST /api/capture/confirm enforces auth, strict schema, confirm=true, and persists confirmation.
+	authed = false
+	req = httptest.NewRequest(http.MethodPost, "/api/capture/confirm", bytes.NewBufferString(`{"id":"`+capturedID+`","confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthed confirm = %d, want 403", rec.Code)
+	}
+	authed = true
+
+	for _, badBody := range []string{
+		`{"id":"` + capturedID + `","confirm":false}`,
+		`{"id":"` + capturedID + `","confirm":true,"extra":1}`,
+		`{"id":"","confirm":true}`,
+	} {
+		req = httptest.NewRequest(http.MethodPost, "/api/capture/confirm", bytes.NewBufferString(badBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad confirm body %s = %d, want 400", badBody, rec.Code)
+		}
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/capture/confirm", bytes.NewBufferString(`{"id":"unknown-id","confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown confirm id = %d, want 404", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/capture/confirm", bytes.NewBufferString(`{"id":"`+capturedID+`","confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid confirm = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var confirmed IntakeProposal
+	if err := json.Unmarshal(rec.Body.Bytes(), &confirmed); err != nil {
+		t.Fatalf("decode confirmed proposal: %v", err)
+	}
+	if !confirmed.Confirmed || confirmed.ConfirmedAt == "" {
+		t.Fatalf("expected Confirmed=true and ConfirmedAt set, got %+v", confirmed)
+	}
+
 	list, err := store.List()
 	if err != nil {
 		t.Fatalf("store.List: %v", err)
 	}
 	if len(list) != 2 {
 		t.Fatalf("store.List len = %d, want 2 (1 linear + 1 voice)", len(list))
+	}
+}
+
+func TestFetchVoiceTranscriptBlocksSSRFAndBadURLs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect-file" {
+			http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"transcript":"should not be fetched"}`))
+	}))
+	defer srv.Close()
+
+	prof := defaultProfile("pi")
+	prof.Checks = []string{"go test ./..."}
+	store := newIntakeStore(t.TempDir(), prof, nil, srv.Client())
+
+	blocked := []string{
+		srv.URL,
+		"http://127.0.0.1/secret",
+		"http://[::1]/secret",
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.0.0.1/internal",
+		"http://0.0.0.0/internal",
+		"file:///etc/passwd",
+		"https://user:pass@example.com/transcript",
+	}
+	for _, u := range blocked {
+		if _, err := store.fetchVoiceTranscript(context.Background(), u); err == nil {
+			t.Fatalf("expected fetchVoiceTranscript(%q) to be blocked", u)
+		}
+	}
+
+	// Redirects to disallowed schemes must also be rejected even when allowPrivateURL is enabled.
+	store.allowPrivateURL = true
+	if _, err := store.fetchVoiceTranscript(context.Background(), srv.URL+"/redirect-file"); err == nil {
+		t.Fatalf("expected redirect to file:// to be blocked")
 	}
 }
 

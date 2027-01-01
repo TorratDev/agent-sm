@@ -89,6 +89,16 @@ func autoProfile(repo string) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
+	if v, ok := os.LookupEnv("SM_FIELD_GUIDE_DIR"); ok {
+		if strings.TrimSpace(v) == "" {
+			return p, fmt.Errorf("SM_FIELD_GUIDE_DIR must not be blank")
+		}
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return p, err
+		}
+		p.FieldGuideDir = abs
+	}
 	if err := p.applyLimitEnv(); err != nil {
 		return p, err
 	}
@@ -271,9 +281,8 @@ func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Req
 			listing.Repo = ""
 			listing.GitError = "repository root is outside the allowed directories"
 		}
-		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		json.NewEncoder(w).Encode(listing)
+		writeJSON(w, http.StatusOK, listing)
 	})
 }
 
@@ -382,12 +391,91 @@ func localHosts(addr string) map[string]bool {
 	}
 }
 
+func isWildcardHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	return h == "" || h == "0.0.0.0" || h == "::"
+}
+
+func hostPortWithDefault(entry, defaultPort string) (string, bool) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" || strings.ContainsAny(entry, "/\\ \t\r\n@") {
+		return "", false
+	}
+	if h, p, err := net.SplitHostPort(entry); err == nil {
+		h = strings.Trim(h, "[]")
+		if h == "" || p == "" {
+			return "", false
+		}
+		return strings.ToLower(net.JoinHostPort(h, p)), true
+	}
+	h := strings.Trim(entry, "[]")
+	if h == "" || defaultPort == "" {
+		return "", false
+	}
+	return strings.ToLower(net.JoinHostPort(h, defaultPort)), true
+}
+
+func allowedServeHosts(addr string, allowRemote bool) (hosts map[string]bool, wildcardRemote bool, listenPort string) {
+	hosts = localHosts(addr)
+	if hosts == nil {
+		hosts = map[string]bool{}
+	}
+	bindHost, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return hosts, false, ""
+	}
+	listenPort = port
+	if !allowRemote {
+		return hosts, false, listenPort
+	}
+	if !isWildcardHost(bindHost) {
+		if hp, ok := hostPortWithDefault(addr, port); ok {
+			hosts[hp] = true
+		}
+	}
+	rawEnv := strings.TrimSpace(os.Getenv("SM_SERVE_ALLOWED_HOSTS"))
+	if rawEnv != "" {
+		for _, entry := range strings.Split(rawEnv, ",") {
+			if hp, ok := hostPortWithDefault(entry, port); ok {
+				hosts[hp] = true
+			}
+		}
+	} else if isWildcardHost(bindHost) {
+		wildcardRemote = true
+	}
+	return hosts, wildcardRemote, listenPort
+}
+
+func requestHostAllowed(rHost string, okHost map[string]bool, wildcardRemote bool, listenPort string) bool {
+	if rHost == "" || strings.ContainsAny(rHost, "/\\ \t\r\n@") {
+		return false
+	}
+	norm := strings.ToLower(rHost)
+	if okHost[norm] {
+		return true
+	}
+	if h, p, err := net.SplitHostPort(rHost); err == nil {
+		h = strings.Trim(h, "[]")
+		if h == "" || p == "" {
+			return false
+		}
+		joined := strings.ToLower(net.JoinHostPort(h, p))
+		if okHost[joined] {
+			return true
+		}
+		if wildcardRemote && listenPort != "" && p == listenPort {
+			return true
+		}
+	}
+	return false
+}
+
 func originAllowed(origin string, hosts map[string]bool, scheme string) bool {
 	if origin == "" {
 		return true
 	}
 	prefix := scheme + "://"
-	return strings.HasPrefix(origin, prefix) && hosts[strings.TrimPrefix(origin, prefix)]
+	return strings.HasPrefix(origin, prefix) && hosts[strings.ToLower(strings.TrimPrefix(origin, prefix))]
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {
@@ -423,21 +511,28 @@ func indexHandler(defaultRepo, provider, sessionToken string, tlsEnabled bool) h
 // serveHandler wraps the serve mux with host/origin/remote checks, auth for every /api/*
 // route, and browser hardening headers.
 func serveHandler(mux http.Handler, addr string, tlsEnabled bool, authorized func(*http.Request) bool) http.Handler {
-	okHost := localHosts(addr)
 	scheme := "http"
 	if tlsEnabled {
 		scheme = "https"
 	}
 	allowRemote := tlsEnabled && !isLoopbackAddr(addr)
+	okHost, wildcardRemote, listenPort := allowedServeHosts(addr, allowRemote)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
-		if !okHost[r.Host] {
+		if !requestHostAllowed(r.Host, okHost, wildcardRemote, listenPort) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		if o := r.Header.Get("Origin"); !originAllowed(o, okHost, scheme) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
+		if o := r.Header.Get("Origin"); o != "" {
+			if wildcardRemote {
+				if !strings.EqualFold(o, scheme+"://"+r.Host) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			} else if !originAllowed(o, okHost, scheme) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
 		}
 		if !allowRemote && !isLoopbackAddr(r.RemoteAddr) {
 			http.Error(w, "forbidden remote address", http.StatusForbidden)
@@ -533,7 +628,7 @@ func resolveDirRunID(root, dir string) (RunID, bool) {
 
 func runDirMtime(dir string) int64 {
 	var best int64
-	for _, name := range []string{"status.json", "events.jsonl", runRecordFile} {
+	for _, name := range []string{"status.json", "events.jsonl", runRecordFile, "ctx.json", "diagnosis.json"} {
 		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && fi.ModTime().UnixNano() > best {
 			best = fi.ModTime().UnixNano()
 		}
@@ -541,7 +636,7 @@ func runDirMtime(dir string) int64 {
 	return best
 }
 
-// latestRun is the newest run directory under root (by the mtime of its status.json, events.jsonl, or run.json).
+// latestRun is the newest run directory under root (by the mtime of its status.json, events.jsonl, run.json, ctx.json, or diagnosis.json).
 func latestRun(root string) (RunID, string) {
 	var best int64
 	var bestID RunID
@@ -596,7 +691,7 @@ func dismissRun(root string, id RunID) error {
 		return err
 	}
 	to := filepath.Join(dest, rel)
-	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(to), privateDirMode); err != nil {
 		return err
 	}
 	return os.Rename(dir, to)
@@ -675,28 +770,28 @@ type runStep struct {
 
 // runSummary is one card on the board, read from a run's scratch directory.
 type runSummary struct {
-	RunID         string     `json:"run_id,omitempty"`
-	Repo          string     `json:"repo,omitempty"`
-	Issue         string     `json:"issue"`
-	IssueRef      *IssueRef  `json:"issue_ref,omitempty"`
-	Attempt       int        `json:"attempt"`
-	Title         string     `json:"title"`
-	Steps         []runStep  `json:"steps"`
-	Exit          string     `json:"exit,omitempty"`
-	Live          string     `json:"live,omitempty"` // the state running now, from next() on the last step
-	Stalled       bool       `json:"stalled,omitempty"`
-	LastTool      string     `json:"last_tool,omitempty"`
-	Cost          float64    `json:"cost_usd"`
-	Started       string     `json:"started,omitempty"`
-	Ended         string     `json:"ended,omitempty"`
-	PR            string     `json:"pr,omitempty"`
-	PRHead        string     `json:"pr_head,omitempty"`
-	CandidateTree string     `json:"candidate_tree,omitempty"`
-	ReviewedTree  string     `json:"reviewed_tree,omitempty"`
-	DiffHash      string     `json:"diff_hash,omitempty"`
+	RunID         string          `json:"run_id,omitempty"`
+	Repo          string          `json:"repo,omitempty"`
+	Issue         string          `json:"issue"`
+	IssueRef      *IssueRef       `json:"issue_ref,omitempty"`
+	Attempt       int             `json:"attempt"`
+	Title         string          `json:"title"`
+	Steps         []runStep       `json:"steps"`
+	Exit          string          `json:"exit,omitempty"`
+	Live          string          `json:"live,omitempty"` // the state running now, from next() on the last step
+	Stalled       bool            `json:"stalled,omitempty"`
+	LastTool      string          `json:"last_tool,omitempty"`
+	Cost          float64         `json:"cost_usd"`
+	Started       string          `json:"started,omitempty"`
+	Ended         string          `json:"ended,omitempty"`
+	PR            string          `json:"pr,omitempty"`
+	PRHead        string          `json:"pr_head,omitempty"`
+	CandidateTree string          `json:"candidate_tree,omitempty"`
+	ReviewedTree  string          `json:"reviewed_tree,omitempty"`
+	DiffHash      string          `json:"diff_hash,omitempty"`
 	Rounds        int             `json:"rounds,omitempty"`
-	Feedback      string          `json:"feedback,omitempty"`  // first line of the last check/review failure
-	Verdict       string          `json:"verdict,omitempty"`   // first line of the reviewer's reasons
+	Feedback      string          `json:"feedback,omitempty"` // first line of the last check/review failure
+	Verdict       string          `json:"verdict,omitempty"`  // first line of the reviewer's reasons
 	ReviewVerdict string          `json:"review_verdict,omitempty"`
 	Reviewers     []ReviewOutcome `json:"reviewers,omitempty"`
 	ReviewNits    []ReviewFinding `json:"review_nits,omitempty"`
@@ -868,7 +963,7 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "diagnosis.json")); err == nil {
 		var d Diagnosis
-		if json.Unmarshal(b, &d) == nil {
+		if json.Unmarshal(b, &d) == nil && validDiagnosis(d) {
 			rs.Diagnosis = &d
 		}
 	}
@@ -964,10 +1059,77 @@ func runTelemetry(eventsPath string) telemetrySummary {
 	return out
 }
 
-func statePayload(iss, scratch, events, runIDStr string) map[string]any {
+const (
+	maxDiagnosisTitleBytes = 512
+	maxDiagnosisCauseBytes = 16 * 1024
+	maxDiagnosisFixBytes   = 16 * 1024
+	maxDiagnosisBodyBytes  = 64 * 1024
+)
+
+func validDiagnosis(d Diagnosis) bool {
+	if d.Kind != "bug" && d.Kind != "follow-up" {
+		return false
+	}
+	title := strings.TrimSpace(d.Title)
+	if title == "" || len(d.Title) > maxDiagnosisTitleBytes {
+		return false
+	}
+	if len(d.Cause) > maxDiagnosisCauseBytes || len(d.Fix) > maxDiagnosisFixBytes || len(d.Body) > maxDiagnosisBodyBytes {
+		return false
+	}
+	return true
+}
+
+func readRunStats(statsPath, runIDStr, repo string, issue int) []Stats {
+	out := []Stats{}
+	if statsPath == "" {
+		return out
+	}
+	if runIDStr != "" {
+		if id, err := ParseRunID(runIDStr); err == nil {
+			if repo == "" {
+				repo = id.Repo
+			}
+			if issue == 0 {
+				issue = id.Issue
+			}
+		}
+	}
+	b, err := os.ReadFile(statsPath)
+	if err != nil {
+		return out
+	}
+	canonRepo := ""
+	cleanRepo := ""
+	if repo != "" {
+		canonRepo = canonicalMainRepo(repo)
+		cleanRepo = filepath.Clean(repo)
+	}
+	for _, st := range parseStatsLines(b) {
+		if runIDStr != "" && st.RunID != "" {
+			if st.RunID == runIDStr {
+				out = append(out, st)
+			}
+			continue
+		}
+		if st.RunID == "" && issue > 0 && st.Issue == issue {
+			if canonRepo == "" || canonicalMainRepo(st.Repo) == canonRepo || filepath.Clean(st.Repo) == cleanRepo {
+				out = append(out, st)
+			}
+		}
+	}
+	return out
+}
+
+func statePayloadWithStats(iss, scratch, events, runIDStr, statsPath, repo string, issue int) map[string]any {
 	var status json.RawMessage
 	if b, err := os.ReadFile(filepath.Join(scratch, "status.json")); err == nil && json.Valid(b) {
 		status = b
+	}
+	if issue <= 0 && iss != "" {
+		if n, err := strconv.Atoi(iss); err == nil && n > 0 {
+			issue = n
+		}
 	}
 	tel := runTelemetry(events)
 	return map[string]any{
@@ -975,12 +1137,17 @@ func statePayload(iss, scratch, events, runIDStr string) map[string]any {
 		"issue":           iss,
 		"status":          status,
 		"events":          readLines(events, 500),
+		"stats":           readRunStats(statsPath, runIDStr, repo, issue),
 		"phases":          tel.Phases,
 		"bounces":         tel.Bounces,
 		"first_pass_ok":   tel.FirstPassOK,
 		"first_pass_runs": tel.FirstPassRuns,
 		"latency":         tel.Latency,
 	}
+}
+
+func statePayload(iss, scratch, events, runIDStr string) map[string]any {
+	return statePayloadWithStats(iss, scratch, events, runIDStr, statsFile(), "", 0)
 }
 
 // serve shows a run live: GET / the page, /api/graph the transitions, /api/state the run so far.
@@ -1036,7 +1203,6 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 	runners := map[string]*Runner{}
 	var runnersMu sync.Mutex
 	slots := newSlots(baseProfile.Concurrency) // jobs running at once, across all repositories
-	unitSlots.resize(baseProfile.Concurrency)
 	runnerFor := func(path string) (*Runner, error) {
 		if path == "" {
 			path = defaultRepo
@@ -1093,12 +1259,13 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler(defaultRepo, baseProfile.Provider, sessionToken, tlsEnabled))
-	registerRunAPI(mux, root, newRunsCache(), runnerFor, auth.valid)
+	registerRunAPI(mux, root, newRunsCache(), baseProfile, allowedRoots, runnerFor, auth.valid)
 	registerPromptAPI(mux, root, baseProfile, auth.valid)
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		scratch, iss := os.Getenv("SM_SCRATCH"), issue
 		events := os.Getenv("SM_EVENTS")
-		var runIDStr string
+		var runIDStr, runRepo string
+		var runIssue int
 		if r.URL.Query().Get("run_id") != "" || r.URL.Query().Get("issue") != "" {
 			id, dir, ok := resolveHTTP(w, r)
 			if !ok {
@@ -1107,14 +1274,19 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			scratch, events = dir, ""
 			iss = strconv.Itoa(id.Issue)
 			runIDStr = id.String()
+			runRepo = id.Repo
+			runIssue = id.Issue
 		}
 		if scratch == "" && iss != "" {
 			if n, err := strconv.Atoi(iss); err == nil && n > 0 {
 				if id, dir, err := lookupRun(root, RunQuery{Issue: n}); err == nil {
 					scratch = dir
 					runIDStr = id.String()
+					runRepo = id.Repo
+					runIssue = id.Issue
 				} else {
 					scratch = filepath.Join(root, iss)
+					runIssue = n
 				}
 			}
 		}
@@ -1124,12 +1296,22 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			if id.Issue > 0 {
 				iss = strconv.Itoa(id.Issue)
 				runIDStr = id.String()
+				runRepo = id.Repo
+				runIssue = id.Issue
 			}
 		}
 		if events == "" && scratch != "" {
 			events = filepath.Join(scratch, "events.jsonl")
 		}
-		json.NewEncoder(w).Encode(statePayload(iss, scratch, events, runIDStr))
+		if runRepo == "" && scratch != "" {
+			if rec, err := LoadRunRecord(scratch); err == nil && rec != nil {
+				runRepo = rec.Repo
+				if runIssue == 0 {
+					runIssue = rec.Issue
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, statePayloadWithStats(iss, scratch, events, runIDStr, statsPath, runRepo, runIssue))
 	})
 
 	// Starting and stopping runs use a selected local repository and the page's token.
@@ -1143,7 +1325,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 	mux.HandleFunc("/api/queue", func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Query().Get("repo")
 		if path == "" && defaultRepo == "" {
-			json.NewEncoder(w).Encode(map[string]any{"can_run": false})
+			writeJSON(w, http.StatusOK, map[string]any{"can_run": false})
 			return
 		}
 		run, err := runnerFor(path)
@@ -1156,7 +1338,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		json.NewEncoder(w).Encode(queueSnapshot(run, profile))
+		writeJSON(w, http.StatusOK, queueSnapshot(run, profile))
 	})
 	mux.HandleFunc("/api/issues", func(w http.ResponseWriter, r *http.Request) {
 		run, err := runnerFor(r.URL.Query().Get("repo"))
@@ -1229,10 +1411,37 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		var req runRequest
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || len(req.Issues) == 0 || len(req.Issues) > 20 ||
+		totalIssues := 0
+		if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		totalIssues = len(req.Issues) + len(req.IssueRefs)
+		if totalIssues == 0 || totalIssues > 20 ||
 			(req.Publish != "" && req.Publish != levelPR) || req.Concurrency < 0 || req.Concurrency > maxConcurrency || (req.Budget != "" && !budgetRe.MatchString(req.Budget)) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
+		}
+		issueNums := make([]int, 0, totalIssues)
+		for _, n := range req.Issues {
+			if n <= 0 {
+				http.Error(w, "bad issue number", http.StatusBadRequest)
+				return
+			}
+			issueNums = append(issueNums, n)
+		}
+		for _, raw := range req.IssueRefs {
+			ref, rerr := ParseIssueRef(raw)
+			if rerr != nil {
+				http.Error(w, "bad issue_ref: "+rerr.Error(), http.StatusBadRequest)
+				return
+			}
+			n, ok := ref.GitHubNumber()
+			if !ok {
+				http.Error(w, "only github issue_refs are supported on /api/run", http.StatusBadRequest)
+				return
+			}
+			issueNums = append(issueNums, n)
 		}
 		run, err := runnerFor(req.Repo)
 		if err != nil {
@@ -1248,30 +1457,25 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		var jobs []Job
 		notes := []string{}
 		seen := map[int]bool{}
-		for _, n := range req.Issues {
-			if n <= 0 {
-				http.Error(w, "bad issue number", http.StatusBadRequest)
-				return
-			}
+		for _, n := range issueNums {
 			// An issue with sub-issues is replaced by the sub-issues that can run now.
 			list, why := expand(r.Context(), profile, run.repo, n)
 			notes = append(notes, why...)
 			for _, i := range list {
 				if !seen[i] {
 					seen[i] = true
-					jobs = append(jobs, Job{Issue: i, Repo: run.repo, Publish: req.Publish, Budget: req.Budget,
+					jobs = append(jobs, Job{Issue: i, IssueRef: GitHubIssueRef(i), Repo: run.repo, Publish: req.Publish, Budget: req.Budget,
 						Models: req.Models, Provider: profile.Provider, Profile: &profile})
 				}
 			}
 		}
 		if req.Concurrency > 0 && run.slots != nil { // the page's choice applies to the whole server
 			run.slots.resize(req.Concurrency)
-			unitSlots.resize(req.Concurrency)
 		}
 		run.Enqueue(jobs)
 		snap := queueSnapshot(run, profile)
 		snap["notes"] = notes
-		json.NewEncoder(w).Encode(snap)
+		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("/api/revise", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
@@ -1358,7 +1562,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		}})
 		snap := queueSnapshot(run, profile)
 		snap["run_id"] = loc.ID.String()
-		json.NewEncoder(w).Encode(snap)
+		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("/api/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
@@ -1376,7 +1580,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	// diagnose runs the auditor on a finished, failed run; the request lasts as long as that session.
 	mux.HandleFunc("/api/diagnose", func(w http.ResponseWriter, r *http.Request) {
@@ -1418,12 +1622,15 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		diag, err := diagnoseRun(rootCtx, d, run.repo, exit, profile)
+		diagCtx, cancel := context.WithCancel(rootCtx)
+		stop := context.AfterFunc(r.Context(), cancel)
+		defer func() { stop(); cancel() }()
+		diag, err := diagnoseRun(diagCtx, d, run.repo, exit, profile)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		json.NewEncoder(w).Encode(diag)
+		writeJSON(w, http.StatusOK, diag)
 	})
 	// diagnosis-issue files a run's diagnosis as a bug or follow-up issue, once.
 	mux.HandleFunc("/api/diagnosis-issue", func(w http.ResponseWriter, r *http.Request) {
@@ -1452,7 +1659,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]string{"url": url})
+		writeJSON(w, http.StatusOK, map[string]string{"url": url})
 	})
 	mux.HandleFunc("/api/stop", func(w http.ResponseWriter, r *http.Request) {
 		if authed(w, r) {
@@ -1467,7 +1674,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			json.NewEncoder(w).Encode(queueSnapshot(run, profile))
+			writeJSON(w, http.StatusOK, queueSnapshot(run, profile))
 		}
 	})
 
@@ -1507,6 +1714,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 
 type runRequest struct {
 	Issues      []int             `json:"issues"`
+	IssueRefs   []string          `json:"issue_refs,omitempty"`
 	Repo        string            `json:"repo,omitempty"`
 	Language    string            `json:"language,omitempty"`
 	Publish     string            `json:"publish"`

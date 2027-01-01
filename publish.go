@@ -261,13 +261,13 @@ func publishNew(r *Run, reviewedTree string, reReviewCycles int) Out {
 	if r.Profile.Management.Mode != "service" {
 		if c.PointsDerived && len(c.Points) > 0 { // the planner derived the points: post them on the issue
 			f := filepath.Join(c.Scratch, "points.md")
-			if os.WriteFile(f, []byte("Derived points:\n\n- "+strings.Join(c.Points, "\n- ")), 0o644) == nil {
+			if writeFileAtomic(f, []byte("Derived points:\n\n- "+strings.Join(c.Points, "\n- ")), privateFileMode) == nil {
 				gh(r, "issue", "comment", n, "--body-file", f)
 			}
 		}
 		if c.Evidence != "" { // the investigator's findings, for later readers of the issue
 			f := filepath.Join(c.Scratch, "findings.md")
-			if os.WriteFile(f, []byte(c.Evidence), 0o644) == nil {
+			if writeFileAtomic(f, []byte(c.Evidence), privateFileMode) == nil {
 				gh(r, "issue", "comment", n, "--body-file", f)
 			}
 		}
@@ -403,7 +403,7 @@ func reconcileFollowUps(r *Run, pr, commitSHA string) {
 	if len(followUps) == 0 {
 		return
 	}
-	var reconciled []string
+	var reconciled, remaining []string
 	for _, fu := range followUps {
 		num := fu
 		if idx := strings.LastIndex(fu, "/"); idx >= 0 {
@@ -417,11 +417,13 @@ func reconcileFollowUps(r *Run, pr, commitSHA string) {
 		if _, ok := gh(r, "issue", "close", num, "--comment", comment); ok {
 			reconciled = append(reconciled, fu)
 			r.Event(map[string]any{"event": "follow-up-reconciled", "url": fu, "pr": pr, "commit": commitSHA})
+		} else {
+			remaining = append(remaining, fu)
 		}
 	}
 	if len(reconciled) > 0 {
 		_ = r.UpdateRecord(func(rec *RunRecord) {
-			rec.FollowUps = nil
+			rec.FollowUps = remaining
 			if rec.Annotations == nil {
 				rec.Annotations = map[string]any{}
 			}
@@ -762,13 +764,16 @@ func auditRun(ctx context.Context, dir, repo, exit string, profile Profile, sb S
 	c.RunBudget, c.Cost, c.CostUnknown = 0, 0, 0 // the run's spent budget must not stop its audit; SessionLimit still applies
 	issue := max(c.Issue, 1)
 	id := RunID{Repo: canonicalMainRepo(c.Repo), Issue: issue, Attempt: 0}
-	if rec, err := LoadRunRecord(dir); err == nil {
-		if parsed, perr := ParseRunID(rec.RunID); perr == nil {
+	var rec *RunRecord
+	if loaded, err := LoadRunRecord(dir); err == nil {
+		rec = loaded
+		if parsed, perr := ParseRunID(loaded.RunID); perr == nil {
 			id = parsed
 		}
 	}
 	r, err := NewRun(id, profile, ctx, RunOptions{
 		Ctx:        c,
+		Record:     rec,
 		Budget:     NewBudget(0, profile.SessionLimit),
 		Sandbox:    sb,
 		ScratchDir: dir,
@@ -800,8 +805,17 @@ func auditRun(ctx context.Context, dir, repo, exit string, profile Profile, sb S
 		return nil, fmt.Errorf("the auditor session ended %s", o)
 	}
 	d.Exit = exit
-	b, _ := json.MarshalIndent(d, "", "  ")
-	return &d, os.WriteFile(filepath.Join(dir, "diagnosis.json"), b, 0o644)
+	return &d, writeJSONAtomic(filepath.Join(dir, "diagnosis.json"), d, true)
+}
+
+func validateDiagnosis(d Diagnosis) error {
+	if !validDiagnosis(d) {
+		return fmt.Errorf("invalid kind, title, cause, fix, or body length")
+	}
+	if strings.TrimSpace(d.Body) == "" {
+		return fmt.Errorf("body must be non-empty and at most %d bytes", maxDiagnosisBodyBytes)
+	}
+	return nil
 }
 
 var fileDiagnosisMu sync.Mutex // one filing at a time, so a double click files one issue
@@ -817,8 +831,11 @@ func fileDiagnosis(ctx context.Context, p Profile, dir, repo string, issue int) 
 		return "", fmt.Errorf("this run has no diagnosis")
 	}
 	var d Diagnosis
-	if err := json.Unmarshal(b, &d); err != nil || d.Title == "" {
-		return "", fmt.Errorf("diagnosis.json is invalid")
+	if err := json.Unmarshal(b, &d); err != nil {
+		return "", fmt.Errorf("diagnosis.json is invalid: %w", err)
+	}
+	if err := validateDiagnosis(d); err != nil {
+		return "", fmt.Errorf("diagnosis.json is invalid: %w", err)
 	}
 	if d.Issue != "" {
 		return d.Issue, nil
@@ -833,8 +850,7 @@ func fileDiagnosis(ctx context.Context, p Profile, dir, repo string, issue int) 
 			return "", fmt.Errorf("gh issue comment: %s", tail(out, 300))
 		}
 		d.Issue = dup
-		b, _ = json.MarshalIndent(d, "", "  ")
-		return d.Issue, os.WriteFile(path, b, 0o644)
+		return d.Issue, writeJSONAtomic(path, d, true)
 	}
 	args := []string{"issue", "create", "--title", d.Title, "--body", body}
 	out, err := shWithProfile(p, ctx, repo, "gh", append(args, "--label", d.Kind)...)
@@ -851,8 +867,7 @@ func fileDiagnosis(ctx context.Context, p Profile, dir, repo string, issue int) 
 			shWithProfile(p, ctx, repo, "gh", "api", "-X", "POST", fmt.Sprintf("repos/{owner}/{repo}/issues/%d/sub_issues", issue), "-F", "sub_issue_id="+strings.TrimSpace(id))
 		}
 	}
-	b, _ = json.MarshalIndent(d, "", "  ")
-	return d.Issue, os.WriteFile(path, b, 0o644)
+	return d.Issue, writeJSONAtomic(path, d, true)
 }
 
 // fixesBaseMarker in an issue body skips the base check in prepare: that issue is the fix.

@@ -96,13 +96,87 @@ func validateFieldGuideDirRuntime(dir, repo string) (string, error) {
 	return realDir, nil
 }
 
+func fieldGuideVisiblePath(fgDir string, sb SandboxConfig) string {
+	if sb.Off {
+		return fgDir
+	}
+	return fieldGuideMount
+}
+
+// resolveConfinedPath resolves rel inside realRoot, following symlinks on the target
+// (or its longest existing ancestor for new paths) and rejecting any symlink escape or dangling symlink.
+func resolveConfinedPath(realRoot, rel string) (string, error) {
+	if strings.TrimSpace(realRoot) == "" {
+		return "", fmt.Errorf("confinement root must not be blank")
+	}
+	canonRoot, err := canonicalExistingDir(realRoot)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(rel) == "" {
+		return "", fmt.Errorf("path must not be blank")
+	}
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q must be relative", rel)
+	}
+	for _, seg := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", fmt.Errorf("path %q escapes root", rel)
+		}
+	}
+	cleanRel := filepath.Clean(rel)
+	if !filepath.IsLocal(cleanRel) {
+		return "", fmt.Errorf("path %q escapes root", rel)
+	}
+	target := filepath.Join(canonRoot, cleanRel)
+	cur := target
+	var tail []string
+	for {
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("path %q contains unresolvable symlink %q: %w", rel, cur, rerr)
+				}
+				return "", fmt.Errorf("resolve path %q: %w", rel, rerr)
+			}
+			resolved = filepath.Clean(resolved)
+			if !within(canonRoot, resolved) {
+				return "", fmt.Errorf("path %q escapes root %s", rel, canonRoot)
+			}
+			candidate := resolved
+			for i := len(tail) - 1; i >= 0; i-- {
+				candidate = filepath.Join(candidate, tail[i])
+			}
+			candidate = filepath.Clean(candidate)
+			if !within(canonRoot, candidate) {
+				return "", fmt.Errorf("path %q escapes root %s", rel, canonRoot)
+			}
+			return candidate, nil
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", fmt.Errorf("stat path %q: %w", rel, lerr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || !within(canonRoot, cur) {
+			return "", fmt.Errorf("path %q has no existing ancestor under %s", rel, canonRoot)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 // fieldGuideInitDigest reads <hostDir>/init.md and returns its sha256:<hex> digest.
 func fieldGuideInitDigest(hostDir string) (string, error) {
 	realDir, err := validateFieldGuideDir(hostDir)
 	if err != nil {
 		return "", err
 	}
-	initPath := filepath.Join(realDir, "init.md")
+	initPath, err := resolveConfinedPath(realDir, "init.md")
+	if err != nil {
+		return "", fmt.Errorf("field_guide_dir init.md: %w", err)
+	}
 	st, err := os.Stat(initPath)
 	if err != nil {
 		return "", fmt.Errorf("field_guide_dir init.md: %w", err)
@@ -158,17 +232,17 @@ type SessionEvent struct {
 
 // SessionData holds all inputs to renderSessionMarkdown.
 type SessionData struct {
-	Ctx              Ctx
-	Exit             Exit
-	GeneratedAt      time.Time
-	ManifestHash     string
-	Annotations      []Annotation
-	AnnotationsMD    string
-	RecordNotes      map[string]any
-	Git              GitSnapshot
-	Transcripts      []TranscriptRef
-	Events           []SessionEvent
-	EventsOmitted    int
+	Ctx           Ctx
+	Exit          Exit
+	GeneratedAt   time.Time
+	ManifestHash  string
+	Annotations   []Annotation
+	AnnotationsMD string
+	RecordNotes   map[string]any
+	Git           GitSnapshot
+	Transcripts   []TranscriptRef
+	Events        []SessionEvent
+	EventsOmitted int
 }
 
 func captureGitSnapshot(repo string) GitSnapshot {
@@ -348,6 +422,7 @@ func collectSessionData(r *Run, exit Exit, now time.Time) SessionData {
 			data.ManifestHash = m.ManifestHash
 		}
 	}
+	var recordAnns []Annotation
 	r.recordMu.RLock()
 	if r.Record != nil {
 		if data.Ctx.CommitSHA == "" && r.Record.CommitSHA != "" {
@@ -355,6 +430,13 @@ func collectSessionData(r *Run, exit Exit, now time.Time) SessionData {
 		}
 		if data.Ctx.CommitSHA == "" && r.Record.PRHead != "" {
 			data.Ctx.CommitSHA = r.Record.PRHead
+		}
+		for _, ha := range r.Record.HumanAnnotations {
+			recordAnns = append(recordAnns, Annotation{
+				At:     ha.CreatedAt,
+				Author: ha.Source,
+				Body:   ha.Text,
+			})
 		}
 		if len(r.Record.Annotations) > 0 {
 			data.RecordNotes = make(map[string]any, len(r.Record.Annotations))
@@ -371,6 +453,9 @@ func collectSessionData(r *Run, exit Exit, now time.Time) SessionData {
 		data.Git = GitSnapshot{HeadSHA: "unknown", HeadTree: "unknown", StagedTree: "unknown"}
 	}
 	data.Annotations, data.AnnotationsMD = collectAnnotations(scratch)
+	if len(recordAnns) > 0 {
+		data.Annotations = append(data.Annotations, recordAnns...)
+	}
 	data.Transcripts = collectTranscriptRefs(scratch)
 	data.Events, data.EventsOmitted = collectSessionEvents(scratch)
 	return data
@@ -381,6 +466,36 @@ func orUnknown(s string) string {
 		return "unknown"
 	}
 	return s
+}
+
+const (
+	maxSessionTitleBytes     = 512
+	maxSessionObjectiveBytes = 4 * 1024
+	maxSessionEvidenceBytes  = 16 * 1024
+	maxSessionSummaryBytes   = 8 * 1024
+	maxSessionVerdictBytes   = 4 * 1024
+	maxSessionFeedbackBytes  = 8 * 1024
+
+	untrustedSessionStart = "--- untrusted session data ---"
+	untrustedSessionEnd   = "--- end untrusted session data ---"
+)
+
+func capUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && (s[n]&0xC0) == 0x80 {
+		n--
+	}
+	return s[:n] + "\n...(truncated)"
+}
+
+func formatUntrustedSessionBlock(s string, maxBytes int) string {
+	capped := capUTF8Bytes(strings.TrimSpace(s), maxBytes)
+	capped = strings.ReplaceAll(capped, untrustedSessionStart, "--- untrusted session data (literal) ---")
+	capped = strings.ReplaceAll(capped, untrustedSessionEnd, "--- end untrusted session data (literal) ---")
+	return untrustedSessionStart + "\n" + capped + "\n" + untrustedSessionEnd
 }
 
 // renderSessionMarkdown deterministically renders SessionData into markdown (zero LLM calls).
@@ -394,7 +509,7 @@ func renderSessionMarkdown(data SessionData) string {
 	b.WriteString(fmt.Sprintf("# Session Summary — Issue #%d\n\n", c.Issue))
 
 	b.WriteString("## Run Metadata\n\n")
-	b.WriteString(fmt.Sprintf("- **Issue**: #%d (%s)\n", c.Issue, orUnknown(c.Title)))
+	b.WriteString(fmt.Sprintf("- **Issue**: #%d (%s)\n", c.Issue, orUnknown(capUTF8Bytes(c.Title, maxSessionTitleBytes))))
 	if c.IssueURL != "" {
 		b.WriteString(fmt.Sprintf("- **Issue URL**: %s\n", c.IssueURL))
 	}
@@ -424,7 +539,7 @@ func renderSessionMarkdown(data SessionData) string {
 	b.WriteString("\n")
 
 	b.WriteString("## Typed Outputs\n\n")
-	b.WriteString(fmt.Sprintf("- **Objective**: %s\n", orUnknown(c.Objective)))
+	b.WriteString(fmt.Sprintf("- **Objective**: %s\n", orUnknown(capUTF8Bytes(c.Objective, maxSessionObjectiveBytes))))
 	if len(c.Points) > 0 {
 		b.WriteString("- **Points**:\n")
 		for _, pt := range c.Points {
@@ -446,17 +561,17 @@ func renderSessionMarkdown(data SessionData) string {
 			b.WriteString(fmt.Sprintf("  - `%s`: %s\n", u.ID, u.Title))
 		}
 	}
-	if c.Evidence != "" {
-		b.WriteString(fmt.Sprintf("\n### Evidence\n\n%s\n", strings.TrimSpace(c.Evidence)))
+	if strings.TrimSpace(c.Evidence) != "" {
+		b.WriteString(fmt.Sprintf("\n### Evidence\n\n%s\n", formatUntrustedSessionBlock(c.Evidence, maxSessionEvidenceBytes)))
 	}
-	if c.Summary != "" {
-		b.WriteString(fmt.Sprintf("\n### Summary\n\n%s\n", strings.TrimSpace(c.Summary)))
+	if strings.TrimSpace(c.Summary) != "" {
+		b.WriteString(fmt.Sprintf("\n### Summary\n\n%s\n", formatUntrustedSessionBlock(c.Summary, maxSessionSummaryBytes)))
 	}
-	if c.Verdict != "" {
-		b.WriteString(fmt.Sprintf("\n### Verdict\n\n%s\n", strings.TrimSpace(c.Verdict)))
+	if strings.TrimSpace(c.Verdict) != "" {
+		b.WriteString(fmt.Sprintf("\n### Verdict\n\n%s\n", formatUntrustedSessionBlock(c.Verdict, maxSessionVerdictBytes)))
 	}
-	if c.Feedback != "" {
-		b.WriteString(fmt.Sprintf("\n### Feedback\n\n%s\n", strings.TrimSpace(c.Feedback)))
+	if strings.TrimSpace(c.Feedback) != "" {
+		b.WriteString(fmt.Sprintf("\n### Feedback\n\n%s\n", formatUntrustedSessionBlock(c.Feedback, maxSessionFeedbackBytes)))
 	}
 	b.WriteString("\n")
 

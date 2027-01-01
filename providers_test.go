@@ -558,8 +558,8 @@ func TestTranscriptIOFailure(t *testing.T) {
 	if err := capture.stdout.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := capture.stdout.Write([]byte("cannot save")); err == nil || !cancelled {
-		t.Fatalf("capture write error did not cancel: %v, cancelled=%v", err, cancelled)
+	if n, err := capture.stdout.Write([]byte("cannot save")); n != len("cannot save") || err != nil || cancelled {
+		t.Fatalf("best-effort capture write failed or cancelled: n=%d err=%v cancelled=%v", n, err, cancelled)
 	}
 	if err := capture.finish(Ok); err == nil {
 		t.Fatal("capture write/close error was ignored")
@@ -567,6 +567,29 @@ func TestTranscriptIOFailure(t *testing.T) {
 	b, err = os.ReadFile(filepath.Join(capture.dir, "result.json"))
 	if err != nil || !strings.Contains(string(b), `"outcome": "ok"`) || !strings.Contains(string(b), "capture_error") {
 		t.Fatalf("capture failure not recorded beside the real outcome: %s, %v", b, err)
+	}
+
+	// Verify per-file byte cap truncates cleanly without returning an error.
+	capTr, err := newTranscript(testRun(t, p, &Ctx{Repo: dir, Scratch: t.TempDir(), Issue: 1}, ""), Review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, maxTranscriptFileBytes+128)
+	if n, err := capTr.stdout.Write(big); n != len(big) || err != nil {
+		t.Fatalf("capped transcript write failed: n=%d err=%v", n, err)
+	}
+	capTr.sessionID = "sess-cap"
+	capTr.costUSD = 0.25
+	if err := capTr.finish(Ok); err != nil {
+		t.Fatalf("capped finish returned error: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(capTr.dir, "stdout.log"))
+	if err != nil || info.Size() != maxTranscriptFileBytes {
+		t.Fatalf("stdout.log size = %v, err=%v, want %d", info, err, maxTranscriptFileBytes)
+	}
+	b, err = os.ReadFile(filepath.Join(capTr.dir, "result.json"))
+	if err != nil || !strings.Contains(string(b), `"truncated": true`) || !strings.Contains(string(b), `"session_id": "sess-cap"`) {
+		t.Fatalf("capped result.json missing metadata: %s, %v", b, err)
 	}
 }
 
@@ -676,7 +699,6 @@ esac
 		b, _ := os.ReadFile(calls)
 		return o, string(b)
 	}
-	runDir := t.TempDir()
 	o, got := runPrep(context.Background(), "only docs", "")
 	if o != Fail || strings.Contains(got, "issue create") || strings.Contains(got, "issue comment") {
 		t.Fatalf("a broken base must stop the run and file nothing: %v\n%s", o, got)
@@ -687,9 +709,9 @@ esac
 	}
 	// filing that run's diagnosis is the user's call; the bug it files may skip the base check
 	t.Setenv("OPENCODE_API_KEY", "")
-	os.WriteFile(filepath.Join(runDir, "diagnosis.json"), []byte(`{"exit":"errored","kind":"bug","title":"fmt fails on main","body":"b"}`), 0o644)
+	os.WriteFile(filepath.Join(scratch, "diagnosis.json"), []byte(`{"exit":"errored","kind":"bug","title":"fmt fails on main","body":"b"}`), 0o644)
 	os.Remove(calls)
-	if url, err := fileDiagnosis(context.Background(), p, runDir, repo, 5); err != nil || url != "https://example/issues/9" {
+	if url, err := fileDiagnosis(context.Background(), p, scratch, repo, 5); err != nil || url != "https://example/issues/9" {
 		t.Fatalf("fileDiagnosis = %q, %v", url, err)
 	}
 	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), fixesBaseMarker) {
@@ -761,7 +783,7 @@ for a; do
   prev="$a"; last="$a"
 done
 prompt="$sys $(cat "${last#@}")"
-emit() { printf '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":%s}],"usage":{"cost":{"total":0.1}}}}\n' "$1"; }
+emit() { printf '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":%s}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_tokens":0,"cache_read_tokens":0,"cost":{"total":0.1}}}}\n' "$1"; }
 case "$prompt" in
   *"You are the planner"*) emit '"{\"status\":\"plan\",\"objective\":\"deliver file\",\"points\":[\"file exists\"],\"points_derived\":false,\"files\":[\"outcome.txt\"],\"verification\":\"default\",\"needs_investigation\":false,\"fits_one_pr\":true,\"units\":[]}"';;
   *"You are the implementation"*) echo delivered > outcome.txt; emit '"{\"status\":\"done\",\"summary\":\"delivered file\"}"';;

@@ -199,10 +199,10 @@ func (p *progress) flushLocked(force bool) {
 	target := filepath.Join(scratch, "status.json")
 	if p.parallel && p.worker != "" {
 		statusDir := filepath.Join(scratch, "status")
-		_ = os.MkdirAll(statusDir, 0o755)
+		_ = os.MkdirAll(statusDir, privateDirMode)
 		target = filepath.Join(statusDir, sanitizeWorkerName(p.worker)+".json")
 	}
-	_ = writeJSONAtomic(target, payload, true)
+	_ = writeJSONAtomicNoSync(target, payload, true)
 }
 
 func sanitizeWorkerName(name string) string {

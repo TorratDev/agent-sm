@@ -93,10 +93,16 @@ func TestGraphEdgesIncludeSelfLoopsAndLimits(t *testing.T) {
 		{"summarize ok offgraph", "summarize", "ok", "summarized", true, false},
 		{"diagnose ok offgraph", "diagnose", "ok", "diagnosed", true, false},
 		{"resolve ok offgraph", "resolve", "ok", "resolved", true, false},
+		{"distill ok offgraph", "distill", "ok", "distilled", true, false},
 	}
 	for _, tc := range cases {
 		if !hasEdge(tc.from, tc.out, tc.to, tc.exit, tc.limit) {
 			t.Errorf("missing expected edge (%s): from=%s out=%s to=%s exit=%v limit=%v", tc.name, tc.from, tc.out, tc.to, tc.exit, tc.limit)
+		}
+	}
+	for _, n := range g.Nodes {
+		if n.ID == "distill" && len(n.Effects) == 0 {
+			t.Errorf("distill node missing effects")
 		}
 	}
 }

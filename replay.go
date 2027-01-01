@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // allowedCtxPatchFields is the strict allowlist of Ctx fields an operator may patch on replay.
@@ -197,13 +198,17 @@ func (r *Runner) runReplay(j *Job, p Profile) {
 		}
 		if m.ManifestHash != j.ExpectedManifestHash {
 			r.wt.Unlock()
-			r.set(func() { j.Err = fmt.Sprintf("stale manifest hash: got %s, want %s", m.ManifestHash, j.ExpectedManifestHash) })
+			r.set(func() {
+				j.Err = fmt.Sprintf("stale manifest hash: got %s, want %s", m.ManifestHash, j.ExpectedManifestHash)
+			})
 			return
 		}
 	}
 	if j.ExpectedTreeHash != "" && srcRec.CandidateTree != "" && srcRec.CandidateTree != j.ExpectedTreeHash {
 		r.wt.Unlock()
-		r.set(func() { j.Err = fmt.Sprintf("stale candidate tree hash: got %s, want %s", srcRec.CandidateTree, j.ExpectedTreeHash) })
+		r.set(func() {
+			j.Err = fmt.Sprintf("stale candidate tree hash: got %s, want %s", srcRec.CandidateTree, j.ExpectedTreeHash)
+		})
 		return
 	}
 
@@ -297,7 +302,7 @@ func (r *Runner) runReplay(j *Job, p Profile) {
 	})
 
 	eventsPath := filepath.Join(newScratch, "events.jsonl")
-	logf, err := os.Create(filepath.Join(newScratch, "run.log"))
+	logf, err := createPrivateLog(filepath.Join(newScratch, "run.log"))
 	if err != nil {
 		r.set(func() { j.Err = err.Error() })
 		return
@@ -322,7 +327,11 @@ func (r *Runner) runReplay(j *Job, p Profile) {
 	}
 
 	cmd := exec.Command(r.self, args...)
-	env := childEnv(j, r.stats, r.effectiveProfile())
+	prof, perr := loadRunProfile(srcDir)
+	if perr != nil {
+		prof = r.effectiveProfile()
+	}
+	env := childEnv(j, r.stats, prof)
 	if j.Confirm {
 		env = append(env, "SM_REPLAY_CONFIRMED=1")
 	}
@@ -393,12 +402,18 @@ type replayRequest struct {
 	Worktree             string         `json:"worktree,omitempty"`
 }
 
+const (
+	replayIdempotencyTTL        = 24 * time.Hour
+	replayIdempotencyMaxEntries = 512
+)
+
 type replayIdempotencyEntry struct {
 	ReplayOf   string
 	StartState string
 	StopAfter  string
 	Status     int
 	Body       map[string]any
+	CreatedAt  time.Time
 }
 
 var (
@@ -406,7 +421,29 @@ var (
 	replayIdempotencyCache = map[string]replayIdempotencyEntry{}
 )
 
-func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root string, runnerFor func(string) (*Runner, error), authValid func(*http.Request) bool) {
+func pruneReplayIdempotencyLocked(now time.Time) {
+	for k, ent := range replayIdempotencyCache {
+		if ent.CreatedAt.IsZero() || now.Sub(ent.CreatedAt) > replayIdempotencyTTL {
+			delete(replayIdempotencyCache, k)
+		}
+	}
+	for len(replayIdempotencyCache) >= replayIdempotencyMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, ent := range replayIdempotencyCache {
+			if first || ent.CreatedAt.Before(oldestTime) {
+				oldestKey, oldestTime, first = k, ent.CreatedAt, false
+			}
+		}
+		if first {
+			break
+		}
+		delete(replayIdempotencyCache, oldestKey)
+	}
+}
+
+func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root string, baseProfile Profile, allowedRoots []string, runnerFor func(string) (*Runner, error), authValid func(*http.Request) bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -509,14 +546,16 @@ func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root
 			"patched_ctx":      projectCtx(&patchedCtx),
 		}
 		if step.Role != "" {
-			prof := settings
+			prof := baseProfile
 			if p, perr := loadRunProfile(dir); perr == nil {
 				prof = p
 			}
+			notes, _, _ := readNotesDir(prof.NotesDir, nil)
 			if tree, cerr := compilePrompt(PromptInput{
 				State:     startState,
 				Step:      step,
 				Profile:   prof,
+				Notes:     notesForRole(notes, step.Role),
 				Preamble:  "Dry-run preview for " + step.Name,
 				Untrusted: untrustedSlotsFromCtx(&patchedCtx),
 			}); cerr == nil {
@@ -552,17 +591,44 @@ func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root
 	}
 
 	if key := strings.TrimSpace(req.IdempotencyKey); key != "" {
+		now := time.Now()
 		replayIdempotencyMu.Lock()
 		if prev, exists := replayIdempotencyCache[key]; exists {
-			replayIdempotencyMu.Unlock()
-			if prev.ReplayOf != id.String() || prev.StartState != step.Name || prev.StopAfter != stopState.String() {
-				http.Error(w, "idempotency_key already used for a different replay request", http.StatusConflict)
+			if prev.CreatedAt.IsZero() || now.Sub(prev.CreatedAt) > replayIdempotencyTTL {
+				delete(replayIdempotencyCache, key)
+			} else {
+				replayIdempotencyMu.Unlock()
+				if prev.ReplayOf != id.String() || prev.StartState != step.Name || prev.StopAfter != stopState.String() {
+					http.Error(w, "idempotency_key already used for a different replay request", http.StatusConflict)
+					return
+				}
+				writeJSON(w, prev.Status, prev.Body)
 				return
 			}
-			writeJSON(w, prev.Status, prev.Body)
-			return
 		}
 		replayIdempotencyMu.Unlock()
+	}
+
+	roots := allowedRoots
+	if len(roots) == 0 {
+		roots = configuredRoots(baseProfile, id.Repo)
+	}
+	worktree := req.Worktree
+	if worktree != "" {
+		canonicalWT, werr := allowedRepo(worktree, roots)
+		if werr != nil {
+			http.Error(w, "worktree rejected: "+werr.Error(), http.StatusForbidden)
+			return
+		}
+		worktree = canonicalWT
+	} else {
+		worktree = srcCtx.Repo
+		if len(allowedRoots) > 0 && worktree != "" {
+			if _, werr := resolveAllowedPath(worktree, roots); werr != nil {
+				http.Error(w, "worktree rejected: "+werr.Error(), http.StatusForbidden)
+				return
+			}
+		}
 	}
 
 	if runnerFor == nil {
@@ -572,15 +638,6 @@ func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root
 	runner, err := runnerFor(id.Repo)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	worktree := req.Worktree
-	if worktree == "" {
-		worktree = srcCtx.Repo
-	}
-	if runner.HasActiveLock(id.Repo, id.Issue, worktree, rec.PR, id.String()) {
-		http.Error(w, "worktree, issue, or PR is already locked by an active run", http.StatusConflict)
 		return
 	}
 
@@ -602,7 +659,10 @@ func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root
 		ExpectedManifestHash: req.ExpectedManifestHash,
 		ExpectedTreeHash:     req.ExpectedTreeHash,
 	}
-	runner.Enqueue([]Job{job})
+	if !runner.EnqueueReplayIfUnlocked(job, id.Repo, id.Issue, worktree, rec.PR, id.String()) {
+		http.Error(w, "worktree, issue, or PR is already locked by an active run", http.StatusConflict)
+		return
+	}
 
 	resp := map[string]any{
 		"api":              apiVersion,
@@ -616,13 +676,16 @@ func handleRunReplay(w http.ResponseWriter, r *http.Request, id RunID, dir, root
 		"worktree":         worktree,
 	}
 	if key := strings.TrimSpace(req.IdempotencyKey); key != "" {
+		now := time.Now()
 		replayIdempotencyMu.Lock()
+		pruneReplayIdempotencyLocked(now)
 		replayIdempotencyCache[key] = replayIdempotencyEntry{
 			ReplayOf:   id.String(),
 			StartState: step.Name,
 			StopAfter:  stopState.String(),
 			Status:     http.StatusAccepted,
 			Body:       resp,
+			CreatedAt:  now,
 		}
 		replayIdempotencyMu.Unlock()
 	}

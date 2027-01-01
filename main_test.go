@@ -409,10 +409,11 @@ printf '%s|' "$@" >> "`+log+`"; echo >> "`+log+`"
 }
 
 func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
-	dir, scratch := t.TempDir(), t.TempDir()
-	writeFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
+	dir := newCheckRepo(t, map[string]string{"a.txt": "x\n"})
+	bin, scratch := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SM_STATS", filepath.Join(bin, "stats.jsonl"))
 	p := defaultProfile("pi")
 	p.SessionLimit, p.RunLimit = 1, 5
 	cost := 0.1
@@ -433,9 +434,9 @@ func TestPassReviewWithRemainingWorkMarksPartial(t *testing.T) {
 	} {
 		t.Setenv("SM_TEST_STDOUT", piOutput(t, tc.result, &cost))
 		c := &Ctx{Repo: dir, Scratch: scratch, RunBudget: 5, Partial: tc.executorPartial}
-		r := testRun(t, p, c, filepath.Join(dir, "stats.jsonl"))
+		r := testRun(t, p, c, filepath.Join(bin, "stats.jsonl"))
 		if tc.want == Pass {
-			r.Record.CandidateTree = testGit(t, dir, "write-tree") // or skip git if not a repo
+			r.Record.CandidateTree = testGit(t, dir, "write-tree")
 		}
 		if got := review(r); got != tc.want {
 			t.Fatalf("%s: review = %v, want %v", tc.result, got, tc.want)
@@ -671,16 +672,16 @@ func TestPiAgentCancellationAndPreSpawnBudget(t *testing.T) {
 	c := &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, Cost: 0}
 	r := testRun(t, p, c, "")
 	r.Root = cancelled
-	if got, _ := piAgent(r, Review, "review", new(any), nil); got != Cancelled {
-		t.Fatalf("cancelled piAgent = %v, want cancelled", got)
+	if got := agent(r, Review, "review", new(any)); got != Cancelled {
+		t.Fatalf("cancelled agent = %v, want cancelled", got)
 	}
 	for _, tc := range []*Ctx{
 		{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, Cost: 1},
 		{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 1, CostUnknown: 1},
 	} {
 		r2 := testRun(t, p, tc, "")
-		if got, _ := piAgent(r2, Review, "review", new(any), nil); got != OverBudget {
-			t.Fatalf("pre-spawn over-budget piAgent = %v, want over-budget", got)
+		if got := agent(r2, Review, "review", new(any)); got != OverBudget {
+			t.Fatalf("pre-spawn over-budget agent = %v, want over-budget", got)
 		}
 	}
 	if n := next(Review, Cancelled, [numStates]int{}); n.Exit != Stopped {

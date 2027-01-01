@@ -73,8 +73,12 @@ use a basic `git diff --check`; configure real build/test checks for meaningful 
 You can override the detected language profile and agent in the page. The page is loopback-only and token-protected, but
 choosing a repo gives the agent access to work in that repo, so only select repositories you trust.
 
-There is no resume: a run always starts at `prepare`. A stopped or failed run leaves its branch
-in place; delete it before running the issue again.
+A saved run can be resumed or replayed with `--from <state>` (and optionally `--stop-after <state>`,
+`--confirm`, or `--dry-run`). A stopped or failed run leaves its branch and worktree in place;
+starting a fresh run without `--from` picks the next free `sm/issue-<n>-<k>` branch and worktree.
+Additional subcommands include `agent-sm revise <repo> <issue> [--run <run-id>] [--worktree <path>] [--pr <n>] [--note <text> | --note-file <path>] [--allow-scope-change]`
+for targeted PR revision and `agent-sm distill <scratch-dir> [--repo <dir>] | agent-sm distill apply <scratch-dir> --proposal <file> [--approve]`
+for proposing and applying validated Field Guide updates.
 
 ## Environment
 
@@ -94,6 +98,7 @@ in place; delete it before running the issue again.
 | `SM_FMT` | profile or none | Formatter run before staging/checks; failure is explicit. Setting `SM_CHECKS` without `SM_FMT` disables the profile formatter. |
 | `SM_ADD_DIRS` | none | Comma-separated directories agents may read outside the repo. |
 | `SM_NOTES_DIR` | none | Operator notes added to dispatches: `all.md`, or `<role>.md` for one step. |
+| `SM_FIELD_GUIDE_DIR` | none | Operator-owned Field Guide directory (must sit outside the home root and target checkout; overrides profile `field_guide_dir`). |
 | `SM_TRANSCRIPTS` | `true` | Local transcript saving (`true`/`false` or `1`/`0`), on by default while runs still error. A capture failure is logged and never fails the step. |
 | `SM_GHIDRA_COPY` | `none` | Legacy-profile-only Ghidra project copy. |
 | `SM_EXPORT` | `~/rescue-re/export` | Legacy-profile-only export; generic runs do not inspect it. |
@@ -122,7 +127,7 @@ receive an immutable resolved snapshot, including models and limits.
 Supported fields are `provider`, `models` (state to CLI model ID), `checks`, `base_checks` (what
 `prepare` runs on the untouched base; default `checks`), `format`,
 `required_test_reports`, `session_limit`, `run_limit`, `timeout_minutes`, `commands`,
-`notes_dir`, `add_dirs`, `links` (gitignored repo files such as a ROM dump, symlinked from the main checkout into each worktree, or hard-linked where Windows denies symlinks; missing ones are skipped), `base`, `jira`, `management`, `transcripts`, `concurrency`, and
+`notes_dir`, `field_guide_dir`, `add_dirs`, `links` (gitignored repo files such as a ROM dump, symlinked from the main checkout into each worktree, or hard-linked where Windows denies symlinks; missing ones are skipped), `base`, `jira`, `management`, `transcripts`, `concurrency`, and
 `legacy_rust_ghidra`. Unknown fields fail startup.
 The only provider is `pi`; `"provider"` must be `"pi"`.
 
@@ -377,8 +382,9 @@ trackers. No sprint management, broad bidirectional mirroring, automatic externa
 or extra publication/merge authorization is implied. Local syntax/fixture checks do not verify
 real GitHub/Jira behavior, live credentials, tenant configuration, or integration performance.
 The durable journal is under `<state-root>/management/<repository-hash>/`, separate from
-rotating run logs, with private files and a per-repository process lock. It currently rewrites
-the complete history; large installations should compact/split this state before scaling it.
+rotating run logs, with private files and a per-repository process lock. Mutations append to
+`oplog.jsonl` and compact automatically into `snapshot.json` (persisting `last_op_seq` across
+compaction and restart), while `lease.json` enforces time-bounded fenced leases.
 
 ## Scripting the server
 
@@ -415,7 +421,7 @@ escapes.
 - Transcripts are on by default. To turn them off, untick **Save transcripts** before Run, set `"transcripts": false` in a profile, or use `SM_TRANSCRIPTS=0`. Each agent call/retry gets a separate private directory at `<scratch>/transcripts/<provider>-<step>-<unique>/`; its path is recorded in `events.jsonl`.
   - `request.json`: exact CLI arguments (including prompts), working directory, schema and start time; no environment dump.
   - `stdout.log` / `stderr.log`: raw CLI streams captured before JSON validation, including malformed output. Claude's stdout includes its message/tool stream and native usage.
-  - `result.json`: agent-call outcome, finish time and any capture error. A logging failure prevents successful workflow continuation, even if the provider itself returned a valid result; provider usage statistics still describe that provider call.
+  - `result.json`: agent-call outcome, finish time and any capture error. A capture failure is logged and never aborts the step; provider usage statistics still describe that provider call.
   - Captures contain only messages exposed by the CLI, not hidden model reasoning. Cancellation, output limits, startup failure or disk errors can leave partial captures; a missing native session log is recorded explicitly. Transcripts are not reconstructed for past runs.
   - Transcripts can contain source code, secrets or sensitive tool output. Directories are private (`0700`), app-created files use `0600`, and nothing expires automatically. Review/delete them when no longer needed; Copilot also retains its original local session history separately. This does **not** enable Claude's permission-bypassing **permission audit**.
 - `stats.jsonl` under the run history (`SM_STATS`): one line per agent session, with its time (`t`) and repository (`repo`), shared by every working directory.

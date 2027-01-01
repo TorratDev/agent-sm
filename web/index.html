@@ -282,7 +282,17 @@
   .inspect-head h3 { margin: 0; font-size: 14px; }
   .inspect-meta { font-size: 12px; color: var(--mute); margin-bottom: 8px; display: grid; gap: 4px; }
   .inspect-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+  .inspect-tabs .btn { margin-left: 0; padding: 4px 10px; font-size: 12.5px; }
+  .inspect-tabs .btn.active { background: var(--ink); border-color: var(--ink); color: var(--bg); }
   .inspect-pre { margin: 6px 0 0; padding: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
+  .inspect-form { display: grid; gap: 8px; font-size: 12.5px; }
+  .inspect-form label { display: grid; gap: 3px; font-weight: 600; color: var(--ink); }
+  .inspect-form textarea, .inspect-form input, .inspect-form select { width: 100%; font: 12px var(--mono); padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
+  .inspect-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .inspect-actions .btn { margin-left: 0; padding: 5px 11px; font-size: 12.5px; }
+  .inspect-status { font-size: 12px; color: var(--mute); overflow-wrap: anywhere; }
+  .inspect-status.bad { color: var(--bad); }
+  .inspect-status.ok { color: var(--ok); }
   @media (max-width: 960px) { .graph-layout.with-inspect { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -312,7 +322,7 @@
         </div>
       </div>
       <div class="graph-layout" id="graphLayout">
-        <svg id="graphSvg" viewBox="0 0 980 430" role="img" aria-label="Authoritative pipeline state graph"></svg>
+        <svg id="graphSvg" viewBox="0 0 980 460" role="img" aria-label="Authoritative pipeline state graph"></svg>
         <aside class="inspect" id="inspect" hidden>
           <div class="inspect-head"><h3 id="inspectTitle">Node</h3><button class="btn close" id="inspectClose">Close</button></div>
           <div class="inspect-meta" id="inspectMeta"></div>
@@ -323,7 +333,11 @@
             <button class="btn" data-art="log">Log</button>
             <button class="btn" data-art="transcript">Transcript</button>
             <button class="btn" data-art="checks">Checks</button>
+            <button class="btn" data-art="prompt">Prompt</button>
+            <button class="btn" data-art="replay">Replay</button>
+            <button class="btn" data-art="session">Session</button>
           </div>
+          <div id="inspectCustom" hidden></div>
           <pre class="inspect-pre" id="inspectBody"></pre>
         </aside>
       </div>
@@ -431,7 +445,7 @@ const ERR_EXIT = new Set(["gave-up", "errored", "escalated"]);
 const EXIT_LABEL = { split: "more work" };
 let DIAGNOSING = new Set(); // runs whose audit is going
 let STATIONS = [], LIMITS = {}, RUNS = [], QUEUE = {}, ISSUES = [], SEL = new Set(), BATCH = new Set();
-let VIEW = "pipeline", PICK = location.hash.slice(1);
+let VIEW = "pipeline", PICK = (() => { const h = location.hash.slice(1); try { return decodeURIComponent(h); } catch { return h; } })();
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const safeURL = u => typeof u === "string" && /^https:\/\//i.test(u) ? u : "";
@@ -533,7 +547,7 @@ function card(c) {
     ${VIEW === "errors" ? `<div class="c-line">${diagram(c)}</div>` : ""}
     ${c.backs.length ? `<div class="chips">${c.backs.map(b => `<span class="chip">${esc(b.from)} ${esc(b.out)} → ${esc(b.to)}${b.count > 1 ? " ×" + esc(b.count) : ""}<span>${esc(b.attempt)}</span></span>`).join("")}</div>` : ""}
     ${c.reason ? `<div class="reason">${esc(c.reason)}</div>` : ""}
-    <div class="c-foot"><span class="c-branch">${c.queued ? "" : "sm/issue-" + esc(c.issue)}</span>${acts}</div>
+    <div class="c-foot"><span class="c-branch">${c.queued ? "" : esc(c.branch || ("sm/issue-" + c.issue))}</span>${acts}</div>
   </article>`;
 }
 
@@ -561,7 +575,7 @@ function flow(all) {
   const reach = Math.max(-1, ...live.map(c => STATIONS.indexOf(c.live)));
   const queued = all.filter(c => c.queued);
   // shortcut: shows the first 12 issue numbers per station and "+k" for the rest; a station list would be next
-  const tags = (cs, cls, why) => cs.slice(0, 12).map(c => `<button class="f-chip ${esc(cls)}${BATCH.has(String(c.issue)) ? " cur" : ""}" data-n="${esc(c.issue)}" title="#${esc(c.issue)} ${esc(c.title || "")} · ${esc(why)}">#${esc(c.issue)}</button>`).join("")
+  const tags = (cs, cls, why) => cs.slice(0, 12).map(c => `<button class="f-chip ${esc(cls)}${BATCH.has(String(c.issue)) ? " cur" : ""}" data-n="${esc(c.issue)}" data-run-id="${esc(c.run_id || "")}" title="#${esc(c.issue)} ${esc(c.title || "")} · ${esc(why)}">#${esc(c.issue)}</button>`).join("")
     + (cs.length > 12 ? `<span class="f-chip ${esc(cls)}" title="${esc(cs.slice(12).map(c => "#" + c.issue).join(" "))}">+${esc(cs.length - 12)}</span>` : "");
   const items = STATIONS.map((name, i) => {
     const on = live.filter(c => c.live === name);
@@ -593,7 +607,7 @@ function renderBoard() {
   $("nRun").textContent = all.filter(c => c.live).length || "";
   $("nErr").textContent = errs.length || "";
   // the pipeline line stands for every run; only the clicked one gets its card (Stop, PR, reason)
-  const list = VIEW === "errors" ? errs : all.filter(c => String(c.issue) === PICK);
+  const list = VIEW === "errors" ? errs : all.filter(c => runKey(c) === PICK || String(c.issue) === PICK);
   $("boardTitle").textContent = VIEW === "errors" ? "Errors" : "Pipeline";
   $("boardNote").textContent = VIEW === "errors" ? "Runs that gave up, errored, were escalated, or stopped writing for 10 minutes."
     : "All runs on one line: who is at each station now, how many got past it (+N), and where a result sent runs back (↩ station ×N). Click a number to open that run.";
@@ -603,8 +617,8 @@ function renderBoard() {
 }
 
 function renderDetail(data) {
-  const r = RUNS.find(x => String(x.issue) === PICK) || {};
-  $("dtitle").textContent = "#" + PICK + (r.title ? " · " + r.title : "");
+  const r = selectedRunObj() || {};
+  $("dtitle").textContent = "#" + (r.issue || PICK) + (r.title ? " · " + r.title : "");
   const st = data.status, ended = (data.events || []).some(e => e.exit);
   $("dline").textContent = !ended && st && st.last_tool ? "last: " + st.last_tool + (st.last_command ? " (" + st.last_command + ")" : "") : "";
   const steps = (data.events || []).filter(e => e.state && e.out), stats = data.stats || [];
@@ -657,7 +671,7 @@ function renderDetail(data) {
     const tokSec = durMs > 0 && outTok > 0 ? fmt(outTok / (durMs / 1000), 1) : "-";
     return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.reviewer || "-")}</td><td>${esc(s.lens || "-")}</td><td class="num">${s.round ? esc(s.round) : "-"}</td><td>${esc(s.verdict || "-")}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt(durMs / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(cachePct)}</td><td class="num">${esc(tokSec)}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
   }).join("") || `<tr><td colspan="17" class="sub">no agent sessions recorded</td></tr>`;
-  const runCard = STATE?.runs?.find(r => String(r.issue) === String(PICK));
+  const runCard = selectedRunObj();
   const rpEl = $("reviewpanel");
   if (runCard && ((runCard.reviewers && runCard.reviewers.length) || (runCard.review_nits && runCard.review_nits.length))) {
     rpEl.hidden = false;
@@ -674,10 +688,18 @@ function renderDetail(data) {
 }
 
 function pick(n) {
-  PICK = n ? String(n) : "";
-  history.replaceState(null, "", PICK ? "#" + PICK : location.pathname);
+  const next = n ? String(n) : "";
+  if (next !== PICK) {
+    DETAIL_PICK = "";
+    DETAIL_DATA = null;
+    closeRunStream();
+  }
+  PICK = next;
+  history.replaceState(null, "", PICK ? "#" + encodeURIComponent(PICK) : location.pathname);
   $("detail").hidden = !PICK;
   renderBoard();
+  renderGraph();
+  if (SEL_NODE) renderInspect();
   if (PICK) tick();
 }
 
@@ -875,7 +897,7 @@ async function openRevise(key, issue) {
   $("reviseDialog").showModal();
   if (REVISE_TARGET.run_id) {
     try {
-      const res = await fetch(`/api/v1/runs/${encodeURIComponent(REVISE_TARGET.run_id)}/diff`, { headers: AUTH ? { Authorization: "Bearer " + AUTH } : {} });
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(REVISE_TARGET.run_id)}/diff`, { credentials: "same-origin" });
       if (res.ok) {
         const d = await res.json();
         $("reviseDiff").textContent = d.diff || "(empty diff)";
@@ -944,7 +966,7 @@ $("diagFile").addEventListener("click", async () => {
   } catch (err) { b.disabled = false; $("diagNote").textContent = "Cannot create: " + err.message; }
 });
 $("dclose").addEventListener("click", () => pick(""));
-$("flow").addEventListener("click", e => { const b = e.target.closest("button[data-n]"); if (b) { pick(b.dataset.n); $("detail").scrollIntoView({ block: "start" }); } });
+$("flow").addEventListener("click", e => { const b = e.target.closest("button[data-n]"); if (b) { pick(b.dataset.runId || b.dataset.n); $("detail").scrollIntoView({ block: "start" }); } });
 $("filter").addEventListener("input", renderIssues);
 $("onlyBatch").addEventListener("change", renderBoard);
 $("refresh").addEventListener("click", () => loadIssues(true));
@@ -979,10 +1001,17 @@ $("runBtn").addEventListener("click", async () => {
 let GRAPH = { nodes: [], edges: [] };
 let SEL_NODE = "";
 let INSPECT_ART = "schema";
+let INSPECT_SEQ = 0;
 let SSE = null;
 let SSE_RUN_ID = "";
 let SSE_CURSOR = 0;
 let SSE_EVENTS = [];
+let SSE_HEALTHY = false;
+let SSE_ENDED = false;
+let SSE_RETRY_MS = 1000;
+let SSE_RETRY_TIMER = null;
+let DETAIL_DATA = null;
+let DETAIL_PICK = "";
 
 const GRAPH_POS = {
   prepare:     { x: 30,  y: 70 },
@@ -1003,7 +1032,9 @@ const GRAPH_POS = {
   diagnose:    { x: 330, y: 340 },
   diagnosed:   { x: 470, y: 340 },
   resolve:     { x: 630, y: 340 },
-  resolved:    { x: 770, y: 340 }
+  resolved:    { x: 770, y: 340 },
+  distill:     { x: 870, y: 340 },
+  distilled:   { x: 870, y: 395 }
 };
 
 function svgEl(tag, attrs, text) {
@@ -1016,7 +1047,7 @@ function svgEl(tag, attrs, text) {
 function selectedRunObj() {
   if (!PICK) return null;
   const q = String(PICK);
-  return RUNS.find(r => (r.run_id && r.run_id === q) || String(r.issue) === q) || null;
+  return RUNS.find(r => r.run_id && String(r.run_id) === q) || RUNS.find(r => String(r.issue) === q) || null;
 }
 
 function renderGraph() {
@@ -1040,7 +1071,7 @@ function renderGraph() {
   defs.appendChild(marker);
   children.push(defs);
 
-  const posOf = id => GRAPH_POS[id] || { x: 30, y: 390 };
+  const posOf = id => GRAPH_POS[id] || { x: 30, y: 395 };
   const grouped = new Map();
   for (const e of GRAPH.edges) {
     const key = e.from + "->" + e.to + (e.limit ? ":L" : "");
@@ -1114,9 +1145,337 @@ function addMetaLine(parent, label, val) {
   parent.appendChild(row);
 }
 
+function makeInspectLabel(text, ctrl) {
+  const lbl = document.createElement("label");
+  lbl.textContent = text;
+  lbl.appendChild(ctrl);
+  return lbl;
+}
+
+function genIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return "replay-" + crypto.randomUUID();
+  }
+  return "replay-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+async function renderPromptTab(n, custom, body, seq) {
+  custom.replaceChildren();
+  custom.hidden = false;
+  body.hidden = true;
+  const status = document.createElement("div");
+  status.className = "inspect-status";
+  status.textContent = "Loading prompt for " + n.id + "...";
+  custom.appendChild(status);
+  try {
+    const res = await fetch("/api/v1/prompts/" + encodeURIComponent(n.id), { credentials: "same-origin" });
+    if (seq !== INSPECT_SEQ) return;
+    if (!res.ok) {
+      status.className = "inspect-status bad";
+      status.textContent = "Prompt unavailable (" + res.status + "): " + (await res.text()).trim();
+      return;
+    }
+    const data = await res.json();
+    if (seq !== INSPECT_SEQ) return;
+    let etag = res.headers.get("ETag") || (data.hash ? '"' + data.hash + '"' : "");
+
+    const form = document.createElement("div");
+    form.className = "inspect-form";
+    const info = document.createElement("div");
+    info.className = "inspect-meta";
+    addMetaLine(info, "Fragment", data.fragment_path || n.id);
+    addMetaLine(info, "Overlaid", data.overlaid ? "yes" : "no");
+    const etagVal = document.createElement("span");
+    etagVal.textContent = etag || "(none)";
+    const etagRow = document.createElement("div");
+    const etagStrong = document.createElement("strong");
+    etagStrong.textContent = "ETag: ";
+    etagRow.append(etagStrong, etagVal);
+    info.appendChild(etagRow);
+    if (data.resolved && data.resolved.tree_hash) {
+      addMetaLine(info, "Tree hash", data.resolved.tree_hash);
+    }
+
+    const area = document.createElement("textarea");
+    area.rows = 8;
+    area.value = data.content || "";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn primary";
+    saveBtn.textContent = "Save overlay";
+    const acts = document.createElement("div");
+    acts.className = "inspect-actions";
+    status.className = "inspect-status";
+    status.textContent = "";
+    acts.append(saveBtn, status);
+
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      status.className = "inspect-status";
+      status.textContent = "Saving...";
+      try {
+        const putRes = await fetch("/api/v1/prompts/" + encodeURIComponent(n.id), {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "If-Match": etag
+          },
+          body: JSON.stringify({ content: area.value })
+        });
+        if (!putRes.ok) {
+          status.className = "inspect-status bad";
+          status.textContent = "Save failed (" + putRes.status + "): " + (await putRes.text()).trim();
+          return;
+        }
+        const saved = await putRes.json();
+        etag = putRes.headers.get("ETag") || (saved.hash ? '"' + saved.hash + '"' : etag);
+        etagVal.textContent = etag;
+        status.className = "inspect-status ok";
+        status.textContent = "Saved overlay (hash " + String(saved.hash || "").slice(0, 12) + ")";
+      } catch (err) {
+        status.className = "inspect-status bad";
+        status.textContent = "Save failed: " + err;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    form.append(info, makeInspectLabel("Prompt overlay fragment", area), acts);
+    if (data.resolved) {
+      const sysPre = document.createElement("pre");
+      sysPre.className = "inspect-pre";
+      sysPre.textContent = data.resolved.system || "";
+      const usrPre = document.createElement("pre");
+      usrPre.className = "inspect-pre";
+      usrPre.textContent = data.resolved.user || "";
+      const sysHdr = document.createElement("strong");
+      sysHdr.textContent = "Resolved system prompt";
+      const usrHdr = document.createElement("strong");
+      usrHdr.textContent = "Resolved user prompt";
+      form.append(sysHdr, sysPre, usrHdr, usrPre);
+    }
+    custom.replaceChildren(form);
+  } catch (err) {
+    if (seq !== INSPECT_SEQ) return;
+    status.className = "inspect-status bad";
+    status.textContent = "Failed to load prompt: " + err;
+  }
+}
+
+function renderReplayTab(n, run, custom, body) {
+  custom.replaceChildren();
+  custom.hidden = false;
+  body.hidden = true;
+  if (!run || !run.run_id) {
+    const msg = document.createElement("div");
+    msg.className = "inspect-status";
+    msg.textContent = "Select an active or completed run to replay.";
+    custom.appendChild(msg);
+    return;
+  }
+
+  const replayStates = STATIONS.filter(s => s !== "prepare");
+  if (!replayStates.length) replayStates.push("plan", "investigate", "execute", "check", "review", "publish");
+
+  const startSel = document.createElement("select");
+  const stopSel = document.createElement("select");
+  const stopSame = document.createElement("option");
+  stopSame.value = "";
+  stopSame.textContent = "(same as start_state)";
+  stopSel.appendChild(stopSame);
+  for (const st of replayStates) {
+    const o1 = document.createElement("option");
+    o1.value = st; o1.textContent = st;
+    startSel.appendChild(o1);
+    const o2 = document.createElement("option");
+    o2.value = st; o2.textContent = st;
+    stopSel.appendChild(o2);
+  }
+  startSel.value = replayStates.includes(n.id) ? n.id : replayStates[0];
+
+  const budgetSel = document.createElement("select");
+  for (const pol of ["preserve", "extend", "reset"]) {
+    const o = document.createElement("option");
+    o.value = pol; o.textContent = pol;
+    budgetSel.appendChild(o);
+  }
+  const extendInp = document.createElement("input");
+  extendInp.type = "number";
+  extendInp.min = "0.01";
+  extendInp.step = "0.01";
+  extendInp.placeholder = "e.g. 5.00";
+  const extendLbl = makeInspectLabel("budget_extend", extendInp);
+  extendLbl.hidden = true;
+  budgetSel.addEventListener("change", () => {
+    extendLbl.hidden = budgetSel.value !== "extend";
+  });
+
+  const patchArea = document.createElement("textarea");
+  patchArea.rows = 4;
+  patchArea.placeholder = '{"feedback":"focus on edge cases"}';
+
+  const dryBtn = document.createElement("button");
+  dryBtn.type = "button";
+  dryBtn.className = "btn";
+  dryBtn.textContent = "Dry-Run Preview";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = "btn primary";
+  confirmBtn.textContent = "Confirm & Enqueue";
+  confirmBtn.disabled = true;
+
+  const status = document.createElement("div");
+  status.className = "inspect-status";
+  const outPre = document.createElement("pre");
+  outPre.className = "inspect-pre";
+  outPre.hidden = true;
+
+  let expectedManifestHash = "";
+  let expectedTreeHash = "";
+
+  const resetPreview = () => {
+    confirmBtn.disabled = true;
+    expectedManifestHash = "";
+    expectedTreeHash = "";
+  };
+  startSel.addEventListener("change", resetPreview);
+  stopSel.addEventListener("change", resetPreview);
+  budgetSel.addEventListener("change", resetPreview);
+  extendInp.addEventListener("input", resetPreview);
+  patchArea.addEventListener("input", resetPreview);
+
+  const buildPayload = dryRun => {
+    const payload = {
+      start_state: startSel.value,
+      budget_policy: budgetSel.value,
+      dry_run: dryRun
+    };
+    if (stopSel.value) payload.stop_after_state = stopSel.value;
+    if (budgetSel.value === "extend" && extendInp.value.trim() !== "") {
+      payload.budget_extend = Number(extendInp.value);
+    }
+    const rawPatch = patchArea.value.trim();
+    if (rawPatch) {
+      payload.ctx_patch = JSON.parse(rawPatch);
+    }
+    if (!dryRun) {
+      payload.confirm = true;
+      payload.idempotency_key = genIdempotencyKey();
+      if (expectedManifestHash) payload.expected_manifest_hash = expectedManifestHash;
+      if (expectedTreeHash) payload.expected_tree_hash = expectedTreeHash;
+    }
+    return payload;
+  };
+
+  dryBtn.addEventListener("click", async () => {
+    let payload;
+    try {
+      payload = buildPayload(true);
+    } catch (err) {
+      status.className = "inspect-status bad";
+      status.textContent = "Invalid ctx_patch JSON: " + err.message;
+      return;
+    }
+    dryBtn.disabled = true;
+    resetPreview();
+    status.className = "inspect-status";
+    status.textContent = "Running dry-run preview...";
+    try {
+      const res = await fetch("/api/v1/runs/" + encodeURIComponent(run.run_id) + "/replay", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        status.className = "inspect-status bad";
+        status.textContent = "Dry-run failed (" + res.status + "): " + text.trim();
+        return;
+      }
+      const data = JSON.parse(text);
+      expectedManifestHash = data.manifest_hash || "";
+      expectedTreeHash = data.candidate_tree || "";
+      confirmBtn.disabled = false;
+      status.className = "inspect-status ok";
+      status.textContent = "Preview ready. Review below and click Confirm & Enqueue.";
+      outPre.textContent = JSON.stringify(data, null, 2);
+      outPre.hidden = false;
+    } catch (err) {
+      status.className = "inspect-status bad";
+      status.textContent = "Dry-run error: " + err;
+    } finally {
+      dryBtn.disabled = false;
+    }
+  });
+
+  confirmBtn.addEventListener("click", async () => {
+    let payload;
+    try {
+      payload = buildPayload(false);
+    } catch (err) {
+      status.className = "inspect-status bad";
+      status.textContent = "Invalid ctx_patch JSON: " + err.message;
+      return;
+    }
+    confirmBtn.disabled = true;
+    status.className = "inspect-status";
+    status.textContent = "Enqueueing replay...";
+    try {
+      const res = await fetch("/api/v1/runs/" + encodeURIComponent(run.run_id) + "/replay", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        status.className = "inspect-status bad";
+        status.textContent = "Enqueue failed (" + res.status + "): " + text.trim();
+        confirmBtn.disabled = false;
+        return;
+      }
+      const data = JSON.parse(text);
+      status.className = "inspect-status ok";
+      status.textContent = "Replay enqueued (idempotency key: " + payload.idempotency_key + ")";
+      outPre.textContent = JSON.stringify(data, null, 2);
+      outPre.hidden = false;
+      tick();
+    } catch (err) {
+      status.className = "inspect-status bad";
+      status.textContent = "Enqueue error: " + err;
+      confirmBtn.disabled = false;
+    }
+  });
+
+  const acts = document.createElement("div");
+  acts.className = "inspect-actions";
+  acts.append(dryBtn, confirmBtn);
+
+  const form = document.createElement("div");
+  form.className = "inspect-form";
+  form.append(
+    makeInspectLabel("start_state", startSel),
+    makeInspectLabel("stop_after_state", stopSel),
+    makeInspectLabel("budget_policy", budgetSel),
+    extendLbl,
+    makeInspectLabel("ctx_patch (optional JSON)", patchArea),
+    acts,
+    status,
+    outPre
+  );
+  custom.appendChild(form);
+}
+
 async function renderInspect() {
   const n = GRAPH.nodes.find(x => x.id === SEL_NODE);
   if (!n) return;
+  const seq = ++INSPECT_SEQ;
+  document.querySelectorAll("#inspectTabs button[data-art]").forEach(b => {
+    b.classList.toggle("active", b.dataset.art === INSPECT_ART);
+  });
   $("inspectTitle").textContent = n.name + " (" + n.kind + ")";
   const meta = $("inspectMeta");
   meta.replaceChildren();
@@ -1134,7 +1493,20 @@ async function renderInspect() {
     if (run.cost_usd) addMetaLine(meta, "Run cost", "$" + Number(run.cost_usd).toFixed(4));
   }
 
+  const custom = $("inspectCustom");
   const body = $("inspectBody");
+  if (INSPECT_ART === "prompt") {
+    await renderPromptTab(n, custom, body, seq);
+    return;
+  }
+  if (INSPECT_ART === "replay") {
+    renderReplayTab(n, run, custom, body);
+    return;
+  }
+  custom.hidden = true;
+  custom.replaceChildren();
+  body.hidden = false;
+
   if (INSPECT_ART === "schema") {
     if (!n.schema) { body.textContent = "(no JSON schema for this node)"; return; }
     try { body.textContent = JSON.stringify(JSON.parse(n.schema), null, 2); }
@@ -1147,44 +1519,130 @@ async function renderInspect() {
   }
   body.textContent = "Loading " + INSPECT_ART + "...";
   try {
-    const res = await fetch("/api/v1/runs/" + encodeURIComponent(run.run_id) + "/" + INSPECT_ART);
+    const res = await fetch("/api/v1/runs/" + encodeURIComponent(run.run_id) + "/" + INSPECT_ART, { credentials: "same-origin" });
+    if (seq !== INSPECT_SEQ) return;
+    if (!res.ok) {
+      body.textContent = "Failed to load " + INSPECT_ART + " (" + res.status + "): " + (await res.text()).trim();
+      return;
+    }
     const data = await res.json();
+    if (seq !== INSPECT_SEQ) return;
+    if (INSPECT_ART === "session") {
+      if (!data.available) { body.textContent = "(no session.md recorded for this run)"; return; }
+      body.textContent = (data.truncated ? "[truncated]\n" : "") + (data.session || "");
+      return;
+    }
     body.textContent = JSON.stringify(data, null, 2);
   } catch (err) {
+    if (seq !== INSPECT_SEQ) return;
     body.textContent = "Failed to load " + INSPECT_ART + ": " + err;
   }
 }
 
 function closeRunStream() {
+  if (SSE_RETRY_TIMER) { clearTimeout(SSE_RETRY_TIMER); SSE_RETRY_TIMER = null; }
   if (SSE) { SSE.close(); SSE = null; }
   SSE_RUN_ID = "";
+  SSE_HEALTHY = false;
+  SSE_ENDED = false;
+  SSE_RETRY_MS = 1000;
 }
 
-function openRunStream(runId) {
+function applyLiveSSEEvent(runId, obj) {
+  const run = RUNS.find(r => r.run_id === runId);
+  if (run) {
+    if (obj.event === "resume") {
+      run.exit = "";
+      run.ended = "";
+    }
+    const liveSteps = SSE_EVENTS.filter(e => e.state && e.out).map(e => ({ state: e.state, out: e.out }));
+    if (liveSteps.length >= (run.steps || []).length || obj.exit) {
+      run.steps = liveSteps;
+    }
+    if (obj.cost_usd) run.cost_usd = obj.cost_usd;
+    if (obj.exit) {
+      run.exit = obj.exit;
+      run.ended = obj.t || run.ended;
+      run.live = "";
+    }
+  }
+  if (DETAIL_DATA && DETAIL_PICK === PICK) {
+    DETAIL_DATA.events = SSE_EVENTS;
+    renderDetail(DETAIL_DATA);
+  }
+  renderBoard();
+  renderGraph();
+}
+
+async function refreshDetailState() {
+  if (!PICK) return;
+  const pickAtReq = PICK;
+  try {
+    const d = await fetch("/api/state?" + runQuery(pickAtReq), { credentials: "same-origin" }).then(r => r.json());
+    if (PICK !== pickAtReq) return;
+    DETAIL_DATA = d;
+    DETAIL_PICK = pickAtReq;
+    renderDetail(d);
+  } catch {}
+}
+
+function openRunStream(runId, isReconnect = false) {
   if (!runId || typeof EventSource === "undefined") return;
-  if (SSE && SSE_RUN_ID === runId) return;
-  closeRunStream();
-  SSE_RUN_ID = runId;
-  SSE_CURSOR = 0;
-  SSE_EVENTS = [];
-  const es = new EventSource("/api/v1/runs/" + encodeURIComponent(runId) + "/events?stream=1&after=0");
+  if (!isReconnect && SSE_RUN_ID === runId && (SSE || SSE_ENDED || SSE_RETRY_TIMER)) return;
+  if (!isReconnect && SSE_RUN_ID !== runId) {
+    closeRunStream();
+    SSE_RUN_ID = runId;
+    SSE_CURSOR = 0;
+    SSE_EVENTS = [];
+    SSE_ENDED = false;
+    SSE_RETRY_MS = 1000;
+  }
+  if (SSE_RETRY_TIMER) { clearTimeout(SSE_RETRY_TIMER); SSE_RETRY_TIMER = null; }
+  if (SSE) { SSE.close(); SSE = null; }
+  const es = new EventSource("/api/v1/runs/" + encodeURIComponent(runId) + "/events?stream=1&after=" + SSE_CURSOR, { withCredentials: true });
   SSE = es;
+  es.onopen = () => {
+    if (SSE !== es) return;
+    SSE_HEALTHY = true;
+    SSE_RETRY_MS = 1000;
+  };
   es.onmessage = ev => {
+    if (SSE !== es) return;
+    SSE_HEALTHY = true;
     try {
       const obj = JSON.parse(ev.data);
       SSE_EVENTS.push(obj);
-      if (ev.lastEventId) SSE_CURSOR = Number(ev.lastEventId) || (SSE_EVENTS.length);
+      if (ev.lastEventId) SSE_CURSOR = Number(ev.lastEventId) || SSE_EVENTS.length;
       else SSE_CURSOR = SSE_EVENTS.length;
-      renderGraph();
+      applyLiveSSEEvent(runId, obj);
     } catch {}
   };
   es.addEventListener("end", () => {
     es.close();
-    if (SSE === es) SSE = null;
+    if (SSE !== es) return;
+    SSE = null;
+    SSE_HEALTHY = false;
+    SSE_ENDED = true;
+    if (SSE_RETRY_TIMER) { clearTimeout(SSE_RETRY_TIMER); SSE_RETRY_TIMER = null; }
+    refreshDetailState();
   });
   es.onerror = () => {
     es.close();
-    if (SSE === es) SSE = null;
+    if (SSE !== es) return;
+    SSE = null;
+    SSE_HEALTHY = false;
+    if (SSE_ENDED || SSE_RUN_ID !== runId) return;
+    const sel = selectedRunObj();
+    if (!sel || sel.run_id !== runId) return;
+    const delay = SSE_RETRY_MS;
+    SSE_RETRY_MS = Math.min(15000, SSE_RETRY_MS * 2);
+    SSE_RETRY_TIMER = setTimeout(() => {
+      SSE_RETRY_TIMER = null;
+      const cur = selectedRunObj();
+      if (!SSE_ENDED && SSE_RUN_ID === runId && cur && cur.run_id === runId) {
+        openRunStream(runId, true);
+      }
+    }, delay);
   };
 }
 
@@ -1198,8 +1656,8 @@ $("inspectTabs").addEventListener("click", e => {
 
 async function loadGraph() {
   try {
-    let r = await fetch("/api/v1/graph");
-    if (!r.ok) r = await fetch("/api/graph");
+    let r = await fetch("/api/v1/graph", { credentials: "same-origin" });
+    if (!r.ok) r = await fetch("/api/graph", { credentials: "same-origin" });
     if (r.ok) {
       GRAPH = await r.json();
       renderGraph();
@@ -1209,8 +1667,8 @@ async function loadGraph() {
 
 async function tick() {
   try {
-    const [runs, q] = await Promise.all([fetch("/api/runs").then(r => r.json()),
-      fetch(withAgent("/api/queue")).then(async r => r.ok ? r.json() : { error: await r.text() })]);
+    const [runs, q] = await Promise.all([fetch("/api/runs", { credentials: "same-origin" }).then(r => r.json()),
+      fetch(withAgent("/api/queue"), { credentials: "same-origin" }).then(async r => r.ok ? r.json() : { error: await r.text() })]);
     RUNS = runs.runs; STATIONS = runs.stations; LIMITS = runs.limits;
     if (q.error) $("qstate").textContent = "cannot use " + REPO + ": " + q.error;
     else if (q.can_run && (!AGENT || q.provider === AGENT)) renderQueue(q); // skip a poll answered for the previous agent
@@ -1220,9 +1678,15 @@ async function tick() {
     $("detail").hidden = !PICK;
     if (PICK) {
       const sel = selectedRunObj();
-      if (sel && sel.run_id) openRunStream(sel.run_id);
-      renderDetail(await fetch("/api/state?" + runQuery(PICK)).then(r => r.json()));
+      const selRunId = sel && sel.run_id ? String(sel.run_id) : "";
+      if (selRunId) openRunStream(selRunId);
+      const skipState = SSE_HEALTHY && selRunId && SSE_RUN_ID === selRunId && DETAIL_PICK === PICK;
+      if (!skipState && !(SSE_ENDED && selRunId && SSE_RUN_ID === selRunId && DETAIL_PICK === PICK)) {
+        await refreshDetailState();
+      }
     } else {
+      DETAIL_PICK = "";
+      DETAIL_DATA = null;
       closeRunStream();
     }
   } catch (err) { $("boardNote").textContent = "cannot reach the server: " + err; }
