@@ -1028,30 +1028,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler(defaultRepo, baseProfile.Provider, sessionToken, tlsEnabled))
-	mux.HandleFunc("/api/graph", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(edges()) })
-	mux.HandleFunc("/api/runs", func(w http.ResponseWriter, r *http.Request) {
-		runs := []runSummary{}
-		for id, d := range runDirs(root) {
-			if rs, ok := readRun(d, time.Now()); ok {
-				if rs.RunID == "" {
-					rs.RunID = id.String()
-				}
-				if rs.Repo == "" {
-					rs.Repo = id.Repo
-				}
-				rs.Issue = strconv.Itoa(id.Issue)
-				rs.Attempt = id.Attempt
-				runs = append(runs, rs)
-			}
-		}
-		sort.Slice(runs, func(i, j int) bool {
-			if runs[i].Started != runs[j].Started {
-				return runs[i].Started > runs[j].Started
-			}
-			return runs[i].RunID < runs[j].RunID
-		})
-		json.NewEncoder(w).Encode(map[string]any{"runs": runs, "stations": stateNames(), "limits": map[string]int{"execute": maxExecute}})
-	})
+	registerRunAPI(mux, root, newRunsCache(), runnerFor, auth.valid)
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		scratch, iss := os.Getenv("SM_SCRATCH"), issue
 		events := os.Getenv("SM_EVENTS")
