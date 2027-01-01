@@ -251,6 +251,39 @@
   #diag .kind.follow-up { background: var(--warn-soft); color: var(--warn); }
   #diag .acts { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 20px; }
   #diag .acts .btn { margin-left: 0; }
+  /* 2D state graph & node inspector */
+  .graph-panel { padding: 14px 16px; margin-bottom: 16px; }
+  .graph-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .graph-legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--mute); }
+  .graph-legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .g-sw { width: 12px; height: 10px; display: inline-block; border: 1.5px solid var(--ink); }
+  .g-sw.agent { border-radius: 4px; border-color: var(--accent, #2563eb); }
+  .g-sw.offgraph { border-style: dashed; }
+  .g-sw.limit { border-color: var(--bad, #dc2626); border-style: dashed; }
+  .g-sw.active { background: var(--ok-soft, #dcfce7); border-color: var(--ok, #16a34a); }
+  .graph-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+  .graph-layout.with-inspect { grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); }
+  #graphSvg { width: 100%; height: auto; min-height: 320px; display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  .g-node { cursor: pointer; }
+  .g-node rect { fill: var(--card); stroke: var(--mute); stroke-width: 1.5; }
+  .g-node.agent rect { stroke: #2563eb; stroke-width: 2; }
+  .g-node.offgraph rect { stroke-dasharray: 4 3; opacity: .9; }
+  .g-node.visited rect { fill: #eff6ff; stroke: #2563eb; }
+  .g-node.active rect { fill: #dcfce7; stroke: #16a34a; stroke-width: 2.5; }
+  .g-node.selected rect { stroke: #f59e0b; stroke-width: 2.5; }
+  .g-node text { fill: var(--ink); font-size: 11px; font-weight: 600; pointer-events: none; }
+  .g-node .g-sub { fill: var(--mute); font-size: 9.5px; font-weight: 400; }
+  .g-edge { fill: none; stroke: var(--mute); stroke-width: 1.3; opacity: .65; }
+  .g-edge.limit { stroke: #dc2626; stroke-dasharray: 4 3; }
+  .g-edge.active { stroke: #16a34a; stroke-width: 2; opacity: 1; }
+  .g-elabel { fill: var(--mute); font-size: 9px; pointer-events: none; }
+  .inspect { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: var(--bg); max-height: 460px; overflow: auto; }
+  .inspect-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .inspect-head h3 { margin: 0; font-size: 14px; }
+  .inspect-meta { font-size: 12px; color: var(--mute); margin-bottom: 8px; display: grid; gap: 4px; }
+  .inspect-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+  .inspect-pre { margin: 6px 0 0; padding: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
+  @media (max-width: 960px) { .graph-layout.with-inspect { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -267,6 +300,34 @@
 <main>
   <section id="board">
     <div class="head"><h2 id="boardTitle">Pipeline</h2><label class="note" id="batchPick" hidden><input type="checkbox" id="onlyBatch"> Only the current batch (<span id="batchList"></span>)</label><span class="note" id="boardNote">All runs on one line: who is at each station now, how many got past it (+N), and where a result sent runs back (↩ station ×N). Click a number to open that run.</span></div>
+    <div class="panel graph-panel" id="graphPanel">
+      <div class="graph-head">
+        <strong>State Graph</strong>
+        <div class="graph-legend">
+          <span><i class="g-sw"></i>code</span>
+          <span><i class="g-sw agent"></i>agent</span>
+          <span><i class="g-sw offgraph"></i>offgraph/exit</span>
+          <span><i class="g-sw limit"></i>limit</span>
+          <span><i class="g-sw active"></i>active</span>
+        </div>
+      </div>
+      <div class="graph-layout" id="graphLayout">
+        <svg id="graphSvg" viewBox="0 0 980 430" role="img" aria-label="Authoritative pipeline state graph"></svg>
+        <aside class="inspect" id="inspect" hidden>
+          <div class="inspect-head"><h3 id="inspectTitle">Node</h3><button class="btn close" id="inspectClose">Close</button></div>
+          <div class="inspect-meta" id="inspectMeta"></div>
+          <div class="inspect-tabs" id="inspectTabs">
+            <button class="btn" data-art="schema">Schema</button>
+            <button class="btn" data-art="ctx">Ctx</button>
+            <button class="btn" data-art="diff">Diff</button>
+            <button class="btn" data-art="log">Log</button>
+            <button class="btn" data-art="transcript">Transcript</button>
+            <button class="btn" data-art="checks">Checks</button>
+          </div>
+          <pre class="inspect-pre" id="inspectBody"></pre>
+        </aside>
+      </div>
+    </div>
     <div class="panel flow" id="flow"></div>
     <div class="grid" id="grid"></div>
     <div class="empty" id="empty" hidden></div>
@@ -830,6 +891,237 @@ $("runBtn").addEventListener("click", async () => {
   }
 });
 
+let GRAPH = { nodes: [], edges: [] };
+let SEL_NODE = "";
+let INSPECT_ART = "schema";
+let SSE = null;
+let SSE_RUN_ID = "";
+let SSE_CURSOR = 0;
+let SSE_EVENTS = [];
+
+const GRAPH_POS = {
+  prepare:     { x: 30,  y: 70 },
+  plan:        { x: 170, y: 70 },
+  investigate: { x: 320, y: 20 },
+  execute:     { x: 470, y: 70 },
+  check:       { x: 620, y: 70 },
+  review:      { x: 770, y: 70 },
+  publish:     { x: 870, y: 170 },
+  ready:       { x: 870, y: 290 },
+  "gave-up":   { x: 470, y: 230 },
+  errored:     { x: 170, y: 230 },
+  split:       { x: 320, y: 230 },
+  escalated:   { x: 770, y: 230 },
+  stopped:     { x: 620, y: 230 },
+  summarize:   { x: 30,  y: 340 },
+  summarized:  { x: 170, y: 340 },
+  diagnose:    { x: 330, y: 340 },
+  diagnosed:   { x: 470, y: 340 },
+  resolve:     { x: 630, y: 340 },
+  resolved:    { x: 770, y: 340 }
+};
+
+function svgEl(tag, attrs, text) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+  if (text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+function selectedRunObj() {
+  if (!PICK) return null;
+  const q = String(PICK);
+  return RUNS.find(r => (r.run_id && r.run_id === q) || String(r.issue) === q) || null;
+}
+
+function renderGraph() {
+  const svg = $("graphSvg");
+  if (!svg || !GRAPH.nodes.length) return;
+  const nw = 104, nh = 42;
+  const run = selectedRunObj();
+  const visited = new Set((run && run.steps || []).map(s => s.state));
+  const live = run ? run.live : "";
+  const activeEdges = new Set();
+  if (run && run.steps && run.steps.length) {
+    for (let i = 0; i < run.steps.length - 1; i++) {
+      activeEdges.add(run.steps[i].state + "|" + run.steps[i].out + "|" + run.steps[i + 1].state);
+    }
+  }
+
+  const children = [];
+  const defs = svgEl("defs");
+  const marker = svgEl("marker", { id: "gArrow", viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+  marker.appendChild(svgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "currentColor" }));
+  defs.appendChild(marker);
+  children.push(defs);
+
+  const posOf = id => GRAPH_POS[id] || { x: 30, y: 390 };
+  const grouped = new Map();
+  for (const e of GRAPH.edges) {
+    const key = e.from + "->" + e.to + (e.limit ? ":L" : "");
+    if (!grouped.has(key)) grouped.set(key, { from: e.from, to: e.to, limit: !!e.limit, outs: [] });
+    grouped.get(key).outs.push(e.out);
+  }
+
+  for (const gEdge of grouped.values()) {
+    const p1 = posOf(gEdge.from), p2 = posOf(gEdge.to);
+    const label = gEdge.outs.join("/");
+    let d, lx, ly;
+    if (gEdge.from === gEdge.to) {
+      const cx = p1.x + nw / 2, ty = p1.y;
+      d = `M ${cx - 16} ${ty} C ${cx - 24} ${ty - 34}, ${cx + 24} ${ty - 34}, ${cx + 16} ${ty}`;
+      lx = cx; ly = ty - 28;
+    } else {
+      const x1 = p1.x + nw / 2, y1 = p1.y + nh / 2;
+      const x2 = p2.x + nw / 2, y2 = p2.y + nh / 2;
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const sx = x1 + (dx / len) * (nw * 0.45), sy = y1 + (dy / len) * (nh * 0.48);
+      const ex = x2 - (dx / len) * (nw * 0.48), ey = y2 - (dy / len) * (nh * 0.5);
+      const curve = gEdge.limit ? 18 : 0;
+      const mx = (sx + ex) / 2 - (dy / len) * curve, my = (sy + ey) / 2 + (dx / len) * curve;
+      d = curve ? `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`
+                : `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+      lx = mx; ly = my - 3;
+    }
+    const isActive = gEdge.outs.some(o => activeEdges.has(gEdge.from + "|" + o + "|" + gEdge.to));
+    const cls = "g-edge" + (gEdge.limit ? " limit" : "") + (isActive ? " active" : "");
+    children.push(svgEl("path", { d, class: cls, "marker-end": "url(#gArrow)" }));
+    if (gEdge.from === gEdge.to || !gEdge.limit || gEdge.outs.length <= 2) {
+      children.push(svgEl("text", { x: lx.toFixed(1), y: ly.toFixed(1), "text-anchor": "middle", class: "g-elabel" }, label));
+    }
+  }
+
+  for (const n of GRAPH.nodes) {
+    const p = posOf(n.id);
+    const cls = ["g-node", n.kind || "code"];
+    if (visited.has(n.id)) cls.push("visited");
+    if (live === n.id) cls.push("active");
+    if (SEL_NODE === n.id) cls.push("selected");
+    const grp = svgEl("g", { class: cls.join(" "), tabindex: "0", role: "button", "aria-label": n.name + " (" + n.kind + ")" });
+    grp.appendChild(svgEl("rect", { x: p.x, y: p.y, width: nw, height: nh, rx: n.kind === "agent" ? 10 : 3 }));
+    grp.appendChild(svgEl("text", { x: p.x + nw / 2, y: p.y + 18, "text-anchor": "middle" }, n.name));
+    const sub = n.role ? n.role : n.kind;
+    grp.appendChild(svgEl("text", { x: p.x + nw / 2, y: p.y + 32, "text-anchor": "middle", class: "g-sub" }, sub));
+    grp.addEventListener("click", () => selectNode(n.id));
+    grp.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectNode(n.id); } });
+    children.push(grp);
+  }
+  svg.replaceChildren(...children);
+}
+
+function selectNode(nodeId) {
+  SEL_NODE = nodeId;
+  $("inspect").hidden = !nodeId;
+  $("graphLayout").classList.toggle("with-inspect", !!nodeId);
+  renderGraph();
+  if (nodeId) renderInspect();
+}
+
+function addMetaLine(parent, label, val) {
+  if (val === undefined || val === null || val === "" || (Array.isArray(val) && !val.length)) return;
+  const row = document.createElement("div");
+  const strong = document.createElement("strong");
+  strong.textContent = label + ": ";
+  const span = document.createElement("span");
+  span.textContent = Array.isArray(val) ? val.join(", ") : String(val);
+  row.append(strong, span);
+  parent.appendChild(row);
+}
+
+async function renderInspect() {
+  const n = GRAPH.nodes.find(x => x.id === SEL_NODE);
+  if (!n) return;
+  $("inspectTitle").textContent = n.name + " (" + n.kind + ")";
+  const meta = $("inspectMeta");
+  meta.replaceChildren();
+  addMetaLine(meta, "Role", n.role);
+  addMetaLine(meta, "Model", n.model);
+  addMetaLine(meta, "Edit", n.edit ? "yes" : "no");
+  addMetaLine(meta, "Effects", n.effects);
+  addMetaLine(meta, "Outcomes", n.outcomes);
+
+  const run = selectedRunObj();
+  if (run) {
+    const visits = (run.steps || []).filter(s => s.state === n.id);
+    addMetaLine(meta, "Run", "#" + run.issue + (run.exit ? " (" + run.exit + ")" : run.live === n.id ? " (live)" : ""));
+    if (visits.length) addMetaLine(meta, "Visits", visits.map(v => v.out).join(" -> "));
+    if (run.cost_usd) addMetaLine(meta, "Run cost", "$" + Number(run.cost_usd).toFixed(4));
+  }
+
+  const body = $("inspectBody");
+  if (INSPECT_ART === "schema") {
+    if (!n.schema) { body.textContent = "(no JSON schema for this node)"; return; }
+    try { body.textContent = JSON.stringify(JSON.parse(n.schema), null, 2); }
+    catch { body.textContent = n.schema; }
+    return;
+  }
+  if (!run || !run.run_id) {
+    body.textContent = "Select an active or completed run to inspect " + INSPECT_ART + ".";
+    return;
+  }
+  body.textContent = "Loading " + INSPECT_ART + "...";
+  try {
+    const res = await fetch("/api/v1/runs/" + encodeURIComponent(run.run_id) + "/" + INSPECT_ART);
+    const data = await res.json();
+    body.textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    body.textContent = "Failed to load " + INSPECT_ART + ": " + err;
+  }
+}
+
+function closeRunStream() {
+  if (SSE) { SSE.close(); SSE = null; }
+  SSE_RUN_ID = "";
+}
+
+function openRunStream(runId) {
+  if (!runId || typeof EventSource === "undefined") return;
+  if (SSE && SSE_RUN_ID === runId) return;
+  closeRunStream();
+  SSE_RUN_ID = runId;
+  SSE_CURSOR = 0;
+  SSE_EVENTS = [];
+  const es = new EventSource("/api/v1/runs/" + encodeURIComponent(runId) + "/events?stream=1&after=0");
+  SSE = es;
+  es.onmessage = ev => {
+    try {
+      const obj = JSON.parse(ev.data);
+      SSE_EVENTS.push(obj);
+      if (ev.lastEventId) SSE_CURSOR = Number(ev.lastEventId) || (SSE_EVENTS.length);
+      else SSE_CURSOR = SSE_EVENTS.length;
+      renderGraph();
+    } catch {}
+  };
+  es.addEventListener("end", () => {
+    es.close();
+    if (SSE === es) SSE = null;
+  });
+  es.onerror = () => {
+    es.close();
+    if (SSE === es) SSE = null;
+  };
+}
+
+$("inspectClose").addEventListener("click", () => selectNode(""));
+$("inspectTabs").addEventListener("click", e => {
+  const b = e.target.closest("button[data-art]");
+  if (!b) return;
+  INSPECT_ART = b.dataset.art;
+  renderInspect();
+});
+
+async function loadGraph() {
+  try {
+    let r = await fetch("/api/v1/graph");
+    if (!r.ok) r = await fetch("/api/graph");
+    if (r.ok) {
+      GRAPH = await r.json();
+      renderGraph();
+    }
+  } catch {}
+}
+
 async function tick() {
   try {
     const [runs, q] = await Promise.all([fetch("/api/runs").then(r => r.json()),
@@ -839,10 +1131,18 @@ async function tick() {
     else if (q.can_run && (!AGENT || q.provider === AGENT)) renderQueue(q); // skip a poll answered for the previous agent
     if ((q.repo || "") !== SHOWN) { SHOWN = q.repo || ""; renderRepo(); if (SHOWN) loadIssues(false); else { renderIssues(); if (!LIST) toggleBrowser(true); } }
     renderBoard();
+    renderGraph();
     $("detail").hidden = !PICK;
-    if (PICK) renderDetail(await fetch("/api/state?" + runQuery(PICK)).then(r => r.json()));
+    if (PICK) {
+      const sel = selectedRunObj();
+      if (sel && sel.run_id) openRunStream(sel.run_id);
+      renderDetail(await fetch("/api/state?" + runQuery(PICK)).then(r => r.json()));
+    } else {
+      closeRunStream();
+    }
   } catch (err) { $("boardNote").textContent = "cannot reach the server: " + err; }
 }
+loadGraph();
 tick(); setInterval(tick, 3000);
 </script>
 </body>

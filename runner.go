@@ -540,6 +540,47 @@ func (r *Runner) Stop() {
 	}
 }
 
+// CancelRun cancels a queued or running job matching id without stopping other jobs.
+func (r *Runner) CancelRun(id RunID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	idRepo := filepath.Clean(id.Repo)
+	idCanon := canonicalMainRepo(id.Repo)
+	matches := func(j *Job) bool {
+		if filepath.Clean(j.RunID.Repo) == idRepo && j.RunID.Issue == id.Issue && j.RunID.Attempt == id.Attempt {
+			return true
+		}
+		if id.Issue <= 0 || j.Issue != id.Issue || j.Attempt != id.Attempt {
+			return false
+		}
+		return id.Repo == "" || filepath.Clean(j.Repo) == idRepo || canonicalMainRepo(j.Repo) == idCanon
+	}
+	cancelled := false
+	for i := len(r.queue) - 1; i >= 0; i-- {
+		j := r.queue[i]
+		if matches(&j) {
+			r.queue = append(r.queue[:i], r.queue[i+1:]...)
+			cancelled = true
+		}
+	}
+	for _, j := range r.running {
+		if matches(j) {
+			if r.stopped == nil {
+				r.stopped = map[*Job]bool{}
+			}
+			r.stopped[j] = true
+			if cmd := r.cmds[j]; cmd != nil && cmd.Process != nil {
+				_ = killProcessGroup(cmd.Process.Pid, syscall.SIGTERM)
+			}
+			cancelled = true
+		}
+	}
+	if cancelled && r.idle != nil {
+		r.idle.Broadcast()
+	}
+	return cancelled
+}
+
 func (r *Runner) Snapshot() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
