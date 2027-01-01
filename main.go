@@ -292,6 +292,7 @@ func next(s State, o Out, visits [numStates]int) Next {
 type Ctx struct {
 	Repo            string
 	Issue           int
+	IssueRef        *IssueRef `json:"issue_ref,omitempty"`
 	Title           string
 	Body            string
 	Evidence        string // investigate -> execute
@@ -334,6 +335,20 @@ type Ctx struct {
 	ReviewOutcomes  []ReviewOutcome `json:"review_outcomes,omitempty"`
 	ReviewNits      []ReviewFinding `json:"review_nits,omitempty"`
 	ReviewVerdict   string          `json:"review_verdict,omitempty"`
+}
+
+// EffectiveIssueRef returns the canonical IssueRef for c, falling back to GitHub integer Issue.
+func (c *Ctx) EffectiveIssueRef() IssueRef {
+	if c == nil {
+		return IssueRef{}
+	}
+	if c.IssueRef != nil && !c.IssueRef.IsZero() {
+		return c.IssueRef.Normalized()
+	}
+	if c.Issue > 0 {
+		return GitHubIssueRef(c.Issue)
+	}
+	return IssueRef{}
 }
 
 // gitOutput runs git with stdout separated from stderr, so warnings never pollute -z path lists.
@@ -1302,6 +1317,13 @@ func runMain(sb SandboxConfig) {
 	}
 	if len(args) >= 2 && args[0] == "distill" {
 		if err := distillCLI(rootCtx, prof, sb, args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) > 0 && args[0] == "capture" {
+		if err := captureCLI(rootCtx, prof, args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

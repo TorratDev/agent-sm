@@ -22,6 +22,7 @@ type Job struct {
 	RunID      RunID             `json:"run_id"`
 	Attempt    int               `json:"attempt,omitempty"`
 	Issue      int               `json:"issue"`
+	IssueRef   IssueRef          `json:"issue_ref,omitzero"`
 	Repo       string            `json:"repo,omitempty"`
 	Publish    string            `json:"publish"` // "" (local only) or "pr"; merge is CLI-only
 	Budget     string            `json:"budget"`
@@ -35,6 +36,17 @@ type Job struct {
 	Branch     string            `json:"branch,omitempty"`
 	Profile    *Profile          `json:"-"`
 	Management string            `json:"management,omitempty"`
+}
+
+// EffectiveIssueRef returns the canonical IssueRef for j, falling back to GitHub integer Issue.
+func (j Job) EffectiveIssueRef() IssueRef {
+	if !j.IssueRef.IsZero() {
+		return j.IssueRef.Normalized()
+	}
+	if j.Issue > 0 {
+		return GitHubIssueRef(j.Issue)
+	}
+	return IssueRef{}
 }
 
 // Runner runs queued jobs, each as `agent-sm <worktree> <issue>` in its own worktree and

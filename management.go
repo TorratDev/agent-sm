@@ -246,6 +246,7 @@ type managementOp struct {
 
 type ManagedItem struct {
 	Number           int       `json:"number"`
+	IssueRef         *IssueRef `json:"issue_ref,omitempty"`
 	JiraKey          string    `json:"jira_key"`
 	Base             string    `json:"base"`
 	Active           bool      `json:"active"`

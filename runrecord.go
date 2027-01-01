@@ -19,7 +19,8 @@ type RunRecord struct {
 	RunID         string         `json:"run_id"`
 	Attempt       int            `json:"attempt"`
 	Repo          string         `json:"repo"`
-	Issue         int            `json:"issue"`
+	Issue         int            `json:"issue,omitempty"`
+	IssueRef      IssueRef       `json:"issue_ref,omitzero"`
 	Branch        string         `json:"branch,omitempty"`
 	Base          string         `json:"base,omitempty"`
 	BaseSHA       string         `json:"base_sha,omitempty"`
@@ -41,6 +42,20 @@ type RunRecord struct {
 	Annotations   map[string]any  `json:"annotations,omitempty"`
 }
 
+// EffectiveIssueRef returns the canonical IssueRef for rec, falling back to GitHub integer Issue.
+func (rec *RunRecord) EffectiveIssueRef() IssueRef {
+	if rec == nil {
+		return IssueRef{}
+	}
+	if !rec.IssueRef.IsZero() {
+		return rec.IssueRef.Normalized()
+	}
+	if rec.Issue > 0 {
+		return GitHubIssueRef(rec.Issue)
+	}
+	return IssueRef{}
+}
+
 func (rec *RunRecord) validate() (RunID, error) {
 	if rec == nil {
 		return RunID{}, fmt.Errorf("nil RunRecord")
@@ -52,9 +67,9 @@ func (rec *RunRecord) validate() (RunID, error) {
 	if err != nil {
 		return RunID{}, fmt.Errorf("invalid run_id in run.json: %w", err)
 	}
-	if filepath.Clean(rec.Repo) != id.Repo || rec.Issue != id.Issue || rec.Attempt != id.Attempt {
-		return RunID{}, fmt.Errorf("run.json run_id (%s, %d, %d) mismatches fields (%s, %d, %d)",
-			id.Repo, id.Issue, id.Attempt, rec.Repo, rec.Issue, rec.Attempt)
+	if filepath.Clean(rec.Repo) != id.Repo || !rec.EffectiveIssueRef().Equal(id.EffectiveIssueRef()) || rec.Attempt != id.Attempt {
+		return RunID{}, fmt.Errorf("run.json run_id (%s, %s, %d) mismatches fields (%s, %s, %d)",
+			id.Repo, id.EffectiveIssueRef().String(), id.Attempt, rec.Repo, rec.EffectiveIssueRef().String(), rec.Attempt)
 	}
 	return id, nil
 }
@@ -102,12 +117,16 @@ func migrateLegacyCtxRecord(dir string) (*RunRecord, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, err
 	}
-	if c.Issue <= 0 || c.Repo == "" {
+	ref := c.EffectiveIssueRef()
+	if ref.IsZero() || c.Repo == "" {
 		return nil, fmt.Errorf("legacy ctx.json missing repo or issue")
 	}
 	repo := canonicalMainRepo(c.Repo)
 	attempt, _ := issueBranchAttempt(c.Branch)
 	id := RunID{Repo: repo, Issue: c.Issue, Attempt: attempt}
+	if c.IssueRef != nil && !c.IssueRef.IsZero() {
+		id.IssueRef = c.IssueRef.Normalized()
+	}
 	if err := id.Validate(); err != nil {
 		return nil, err
 	}
@@ -117,6 +136,7 @@ func migrateLegacyCtxRecord(dir string) (*RunRecord, error) {
 		Attempt:       id.Attempt,
 		Repo:          id.Repo,
 		Issue:         id.Issue,
+		IssueRef:      id.IssueRef,
 		Branch:        c.Branch,
 		Base:          c.Base,
 		PR:            c.PR,

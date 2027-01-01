@@ -28,7 +28,14 @@ var (
 // A merged PR alone does not stop the run: a partial fix ("Refs #N") leaves the issue open on purpose.
 func handledElsewhere(r *Run) string {
 	c := r.Ctx
+	ref := c.EffectiveIssueRef()
+	if ref.Provider != "github" {
+		return ""
+	}
 	n := strconv.Itoa(c.Issue)
+	if num, ok := ref.GitHubNumber(); ok {
+		n = strconv.Itoa(num)
+	}
 	if out, err := r.Sh(c.Repo, "gh", "issue", "view", n, "--json", "state", "--jq", ".state"); err == nil && strings.TrimSpace(out) == "CLOSED" {
 		return "issue #" + n + " is closed"
 	}
@@ -84,8 +91,26 @@ func issueBranchName(issue, attempt int) string {
 	return name
 }
 
+func issueRefBranchName(ref IssueRef, attempt int) string {
+	if n, ok := ref.GitHubNumber(); ok {
+		return issueBranchName(n, attempt)
+	}
+	name := "sm/issue-" + ref.BranchSlug()
+	if attempt > 0 {
+		name += "-attempt-" + strconv.Itoa(attempt)
+	}
+	return name
+}
+
 // An empty worktreeRoot selects only a branch, for direct CLI runs.
 func nextIssueBranch(ctx context.Context, p Profile, repo string, issue int, worktreeRoot string) (string, string, error) {
+	return nextIssueRefBranch(ctx, p, repo, GitHubIssueRef(issue), worktreeRoot)
+}
+
+func nextIssueRefBranch(ctx context.Context, p Profile, repo string, ref IssueRef, worktreeRoot string) (string, string, error) {
+	if err := ref.Validate(); err != nil {
+		return "", "", err
+	}
 	registered := map[string]bool{}
 	if worktreeRoot != "" {
 		out, err := shWithProfile(p, ctx, repo, "git", "worktree", "list", "--porcelain", "-z")
@@ -98,12 +123,14 @@ func nextIssueBranch(ctx context.Context, p Profile, repo string, issue int, wor
 			}
 		}
 	}
+	baseBranch := issueRefBranchName(ref, 0)
+	wtPrefix := ref.ScratchSegment() + "-sm"
 	for attempt := 0; ; attempt++ {
-		branch := issueBranchName(issue, attempt)
+		branch := issueRefBranchName(ref, attempt)
 		dir := ""
 		if worktreeRoot != "" {
-			suffix := strings.TrimPrefix(branch, issueBranchName(issue, 0))
-			dir = filepath.Join(worktreeRoot, strconv.Itoa(issue)+"-sm"+suffix)
+			suffix := strings.TrimPrefix(branch, baseBranch)
+			dir = filepath.Join(worktreeRoot, wtPrefix+suffix)
 			if registered[dir] {
 				continue
 			}
@@ -157,9 +184,18 @@ func nextIssueBranch(ctx context.Context, p Profile, repo string, issue int, wor
 
 func checkRunBranch(r *Run) error {
 	c := r.Ctx
-	match := issueBranchRe.FindStringSubmatch(c.Branch)
-	if match == nil || match[1] != strconv.Itoa(c.Issue) {
-		return fmt.Errorf("invalid run branch %q for issue %d", c.Branch, c.Issue)
+	ref := c.EffectiveIssueRef()
+	if ref.Provider == "github" || ref.IsZero() {
+		match := issueBranchRe.FindStringSubmatch(c.Branch)
+		if match == nil || match[1] != strconv.Itoa(c.Issue) {
+			return fmt.Errorf("invalid run branch %q for issue %d", c.Branch, c.Issue)
+		}
+	} else {
+		base := issueRefBranchName(ref, 0)
+		_, ok := issueBranchAttempt(c.Branch)
+		if !ok || (c.Branch != base && !strings.HasPrefix(c.Branch, base+"-attempt-")) {
+			return fmt.Errorf("invalid run branch %q for issue %s", c.Branch, ref.String())
+		}
 	}
 	out, err := r.Sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {

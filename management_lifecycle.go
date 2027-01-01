@@ -48,11 +48,14 @@ func (m *manager) register(ctx context.Context, n int, active bool, pr int, prog
 		if active && gh.State != "open" {
 			return fmt.Errorf("closed issue cannot start implementation")
 		}
-		key := strconv.Itoa(n)
+		ref := GitHubIssueRef(n)
+		key := ref.JournalKey()
 		item := m.state.Items[key]
 		if item == nil {
-			item = &ManagedItem{Number: n, JiraKey: meta.JiraKey, Base: strings.TrimPrefix(meta.Base, "origin/")}
+			item = &ManagedItem{Number: n, IssueRef: &ref, JiraKey: meta.JiraKey, Base: strings.TrimPrefix(meta.Base, "origin/")}
 			m.state.Items[key] = item
+		} else if item.IssueRef == nil {
+			item.IssueRef = &ref
 		}
 		if item.JiraKey != meta.JiraKey || item.Base != strings.TrimPrefix(meta.Base, "origin/") {
 			return fmt.Errorf("managed issue mapping/base changed; approved structural reconciliation required")

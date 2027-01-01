@@ -21,21 +21,46 @@ import (
 	"time"
 )
 
-var issueBranchAttemptRe = regexp.MustCompile(`^sm/issue-([1-9][0-9]*)(?:-([1-9][0-9]*))?$`)
+var (
+	issueBranchAttemptRe    = regexp.MustCompile(`^sm/issue-([1-9][0-9]*)(?:-([1-9][0-9]*))?$`)
+	issueRefBranchAttemptRe = regexp.MustCompile(`^sm/issue-([a-z][a-z0-9_-]*-[A-Za-z0-9._-]+?)(?:-attempt-([1-9][0-9]*))?$`)
+)
 
 // RunID uniquely identifies one execution attempt of an issue in a repository.
 type RunID struct {
-	Repo    string `json:"repo"`
-	Issue   int    `json:"issue"`
-	Attempt int    `json:"attempt"`
+	Repo     string   `json:"repo"`
+	Issue    int      `json:"issue,omitempty"`
+	IssueRef IssueRef `json:"issue_ref,omitzero"`
+	Attempt  int      `json:"attempt"`
 }
 
-// Validate checks that id has a non-empty repo, positive issue, and non-negative attempt.
+// EffectiveIssueRef returns the canonical IssueRef for id, falling back to GitHub integer Issue.
+func (id RunID) EffectiveIssueRef() IssueRef {
+	if !id.IssueRef.IsZero() {
+		return id.IssueRef.Normalized()
+	}
+	if id.Issue > 0 {
+		return GitHubIssueRef(id.Issue)
+	}
+	return IssueRef{}
+}
+
+// Validate checks that id has a non-empty repo, a valid issue (integer or IssueRef), and non-negative attempt.
 func (id RunID) Validate() error {
 	if strings.TrimSpace(id.Repo) == "" {
 		return fmt.Errorf("run_id repo is required")
 	}
-	if id.Issue <= 0 {
+	if !id.IssueRef.IsZero() {
+		if err := id.IssueRef.Validate(); err != nil {
+			return fmt.Errorf("run_id issue_ref: %w", err)
+		}
+		if id.Issue < 0 {
+			return fmt.Errorf("run_id issue must not be negative, got %d", id.Issue)
+		}
+		if n, ok := id.IssueRef.GitHubNumber(); ok && id.Issue > 0 && id.Issue != n {
+			return fmt.Errorf("run_id issue %d mismatches issue_ref %s", id.Issue, id.IssueRef.String())
+		}
+	} else if id.Issue <= 0 {
 		return fmt.Errorf("run_id issue must be positive, got %d", id.Issue)
 	}
 	if id.Attempt < 0 {
@@ -47,9 +72,13 @@ func (id RunID) Validate() error {
 // String encodes id as a stable, URL-safe opaque token.
 func (id RunID) String() string {
 	norm := RunID{
-		Repo:    filepath.Clean(id.Repo),
-		Issue:   id.Issue,
-		Attempt: id.Attempt,
+		Repo:     filepath.Clean(id.Repo),
+		Issue:    id.Issue,
+		IssueRef: id.IssueRef.Normalized(),
+		Attempt:  id.Attempt,
+	}
+	if id.IssueRef.IsZero() {
+		norm.IssueRef = IssueRef{}
 	}
 	b, _ := json.Marshal(norm)
 	return base64.RawURLEncoding.EncodeToString(b)
@@ -69,26 +98,43 @@ func ParseRunID(s string) (RunID, error) {
 		return RunID{}, fmt.Errorf("invalid run_id payload: %w", err)
 	}
 	id.Repo = filepath.Clean(id.Repo)
+	if !id.IssueRef.IsZero() {
+		id.IssueRef = id.IssueRef.Normalized()
+	}
 	if err := id.Validate(); err != nil {
 		return RunID{}, err
 	}
 	return id, nil
 }
 
-// issueBranchAttempt extracts the retry attempt number from a branch named sm/issue-N or sm/issue-N-K.
+// issueBranchAttempt extracts the retry attempt number from a branch named sm/issue-N, sm/issue-N-K,
+// sm/issue-<slug>, or sm/issue-<slug>-attempt-K.
 func issueBranchAttempt(branch string) (int, bool) {
-	m := issueBranchAttemptRe.FindStringSubmatch(strings.TrimSpace(branch))
-	if m == nil {
-		return 0, false
+	b := strings.TrimSpace(branch)
+	if m := issueBranchAttemptRe.FindStringSubmatch(b); m != nil {
+		if m[1] == "" {
+			return 0, false
+		}
+		if m[2] == "" {
+			return 0, true
+		}
+		n, err := strconv.Atoi(m[2])
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
 	}
-	if m[2] == "" {
-		return 0, true
+	if m := issueRefBranchAttemptRe.FindStringSubmatch(b); m != nil {
+		if m[2] == "" {
+			return 0, true
+		}
+		n, err := strconv.Atoi(m[2])
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
 	}
-	n, err := strconv.Atoi(m[2])
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
+	return 0, false
 }
 
 // canonicalMainRepo resolves dir to the canonical path of the main git checkout (not a linked worktree).
@@ -128,7 +174,11 @@ func runScratch(id RunID) string {
 
 func runScratchUnder(root string, id RunID) string {
 	repoHash := sha256.Sum256([]byte(filepath.Clean(id.Repo)))
-	base := filepath.Join(root, "repos", hex.EncodeToString(repoHash[:8]), strconv.Itoa(id.Issue))
+	seg := id.EffectiveIssueRef().ScratchSegment()
+	if seg == "" {
+		seg = strconv.Itoa(id.Issue)
+	}
+	base := filepath.Join(root, "repos", hex.EncodeToString(repoHash[:8]), seg)
 	if id.Attempt > 0 {
 		return filepath.Join(base, "attempt-"+strconv.Itoa(id.Attempt))
 	}
