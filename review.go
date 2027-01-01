@@ -193,12 +193,18 @@ func reviewDispatchInputs(r *Run) (string, map[string]string) {
 	if c.LastRevise != "" {
 		extra += "\nRe-review: inspect the entire PR delta against base (not only recent changes) and confirm each requested change in the feedback slot was made."
 	}
+	if c.IsRevision {
+		extra += "\nRevision review: inspect the entire PR delta against base and confirm the human directives in the human_notes slot were addressed."
+	}
 	untrusted := map[string]string{
 		"summary":  c.Summary,
 		"evidence": c.Evidence,
 		"check":    c.CheckOut,
 		"feedback": c.LastRevise,
 		"diff":     c.Diff,
+	}
+	if notes := formatHumanNotes(r); notes != "" {
+		untrusted["human_notes"] = notes
 	}
 	return extra, untrusted
 }

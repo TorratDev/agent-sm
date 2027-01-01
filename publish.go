@@ -62,8 +62,6 @@ func publish(r *Run) Out {
 		r.Event(map[string]any{"event": "publish", "stop": why})
 		return Blocked
 	}
-	n := strconv.Itoa(c.Issue)
-	branch := c.Branch
 
 	// Fail closed: staged tree must match the reviewed candidate tree before commit/push.
 	var reviewedTree, candidateTree, diffArtifact, diffHash string
@@ -124,6 +122,25 @@ func publish(r *Run) Out {
 		r.Event(map[string]any{"event": "publish", "stop": "nothing staged: no change to deliver"})
 		return Blocked
 	}
+	var existingPR string
+	r.recordMu.RLock()
+	if r.Record != nil {
+		existingPR = r.Record.PR
+	}
+	r.recordMu.RUnlock()
+	if c.PR == "" && existingPR != "" {
+		c.PR = existingPR
+	}
+	if c.IsRevision && c.PR != "" {
+		return publishUpdate(r, reviewedTree)
+	}
+	return publishNew(r, reviewedTree, reReviewCycles)
+}
+
+func publishNew(r *Run, reviewedTree string, reReviewCycles int) Out {
+	c := r.Ctx
+	n := strconv.Itoa(c.Issue)
+	branch := c.Branch
 	author, footer := attribution()
 	msg := fmt.Sprintf("%s (#%d)\n\nCo-authored-by: %s", c.Title, c.Issue, author)
 	if _, ok := git(r, "commit", "-q", "-m", msg); !ok {
@@ -260,6 +277,161 @@ func publish(r *Run) Out {
 	if c.Level != levelMerge {
 		return Ok
 	}
+	return mergePR(r, pr, prHead)
+}
+
+func publishUpdate(r *Run, reviewedTree string) Out {
+	c := r.Ctx
+	branch := c.Branch
+	pr := c.PR
+
+	// Fetch remote head and fail closed on unexpected divergence from recorded PRHead.
+	if _, ok := git(r, "fetch", "--", "origin", branch); !ok {
+		return Fail
+	}
+	remoteHead, remoteOK := git(r, "rev-parse", "refs/remotes/origin/"+branch)
+	var recordedPRHead string
+	r.recordMu.RLock()
+	if r.Record != nil {
+		recordedPRHead = r.Record.PRHead
+	}
+	r.recordMu.RUnlock()
+	if recordedPRHead == "" {
+		recordedPRHead = c.CommitSHA
+	}
+	if recordedPRHead != "" && (!remoteOK || remoteHead != recordedPRHead) {
+		r.Event(map[string]any{
+			"event":            "publish-error",
+			"err":              "remote branch diverged from recorded pr_head",
+			"expected_pr_head": recordedPRHead,
+			"actual_pr_head":   remoteHead,
+		})
+		_ = r.UpdateRecord(func(rec *RunRecord) {
+			if rec.Annotations == nil {
+				rec.Annotations = map[string]any{}
+			}
+			rec.Annotations["remote_diverged"] = true
+		})
+		return Fail
+	}
+	if remoteOK && remoteHead != "" {
+		if _, err := r.Sh(c.Repo, "git", "merge-base", "--is-ancestor", remoteHead, "HEAD"); err != nil {
+			r.Event(map[string]any{
+				"event":          "publish-error",
+				"err":            "local branch is not a fast-forward of remote head",
+				"remote_pr_head": remoteHead,
+			})
+			return Fail
+		}
+	}
+
+	// Prefer appending a commit / fast-forward rather than destructive automatic rebase.
+	author, footer := attribution()
+	msg := fmt.Sprintf("%s (#%d)\n\nCo-authored-by: %s", c.Title, c.Issue, author)
+	if _, ok := git(r, "commit", "-q", "-m", msg); !ok {
+		return Fail
+	}
+	prHead, _ := git(r, "rev-parse", "HEAD")
+	c.CommitSHA = prHead
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.CommitSHA = prHead
+	})
+	r.Event(map[string]any{"event": "commit", "commit": prHead, "tree": reviewedTree, "branch": branch})
+
+	expectedOID := remoteHead
+	if expectedOID == "" {
+		expectedOID = recordedPRHead
+	}
+	leaseArg := "refs/heads/" + branch + ":" + expectedOID
+	if _, ok := git(r, "push", "--force-with-lease="+leaseArg, "origin", branch); !ok {
+		return Fail
+	}
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.PRHead = prHead
+		rec.CommitSHA = prHead
+	})
+	r.Event(map[string]any{"event": "pushed", "branch": branch, "commit": prHead, "pr_head": prHead, "tree": reviewedTree})
+
+	prBody := fmt.Sprintf("Close #%d\n\n%s\n\n%s", c.Issue, c.Summary, footer)
+	title := c.Title
+	if c.JiraKey != "" && !jiraTitleKey(title, c.JiraKey) {
+		title = c.JiraKey + " " + title
+	}
+	if _, ok := gh(r, "pr", "edit", pr, "--title", title, "--body", prBody); !ok {
+		return Fail
+	}
+	if r.Profile.Management.Mode == "service" {
+		number, err := strconv.Atoi(pr)
+		if err != nil || number <= 0 {
+			c.ManagementError = "invalid PR identity"
+			return Fail
+		}
+		if err := manageRun(r, false, number, "PR #"+pr+" updated ("+shortSHA(prHead)+")\nPASS: "+c.Verdict+"\n"+c.Evidence, false); err != nil {
+			return Fail
+		}
+	} else {
+		gh(r, "pr", "comment", pr, "--body", fmt.Sprintf("Revision pushed (%s): PASS: %s", shortSHA(prHead), c.Verdict))
+	}
+	r.Event(map[string]any{"event": "pr-updated", "pr": pr, "commit": prHead})
+
+	reconcileFollowUps(r, pr, prHead)
+
+	if c.Level != levelMerge {
+		return Ok
+	}
+	return mergePR(r, pr, prHead)
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func reconcileFollowUps(r *Run, pr, commitSHA string) {
+	c := r.Ctx
+	if c.Partial {
+		return
+	}
+	var followUps []string
+	r.recordMu.RLock()
+	if r.Record != nil {
+		followUps = append([]string(nil), r.Record.FollowUps...)
+	}
+	r.recordMu.RUnlock()
+	if len(followUps) == 0 {
+		return
+	}
+	var reconciled []string
+	for _, fu := range followUps {
+		num := fu
+		if idx := strings.LastIndex(fu, "/"); idx >= 0 {
+			num = fu[idx+1:]
+		}
+		num = strings.TrimSpace(num)
+		if num == "" {
+			continue
+		}
+		comment := fmt.Sprintf("Completed in PR #%s (%s) during revision.", pr, shortSHA(commitSHA))
+		if _, ok := gh(r, "issue", "close", num, "--comment", comment); ok {
+			reconciled = append(reconciled, fu)
+			r.Event(map[string]any{"event": "follow-up-reconciled", "url": fu, "pr": pr, "commit": commitSHA})
+		}
+	}
+	if len(reconciled) > 0 {
+		_ = r.UpdateRecord(func(rec *RunRecord) {
+			rec.FollowUps = nil
+			if rec.Annotations == nil {
+				rec.Annotations = map[string]any{}
+			}
+			rec.Annotations["reconciled_follow_ups"] = reconciled
+		})
+	}
+}
+
+func mergePR(r *Run, pr, prHead string) Out {
+	c := r.Ctx
 	if _, ok := gh(r, "pr", "ready", pr); !ok {
 		return Fail
 	}
