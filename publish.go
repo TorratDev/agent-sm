@@ -130,6 +130,10 @@ func publish(r *Run) Out {
 		return Fail
 	}
 	commitSHA, _ := git(r, "rev-parse", "HEAD")
+	c.CommitSHA = commitSHA
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.CommitSHA = commitSHA
+	})
 	r.Event(map[string]any{"event": "commit", "commit": commitSHA, "tree": reviewedTree, "branch": branch})
 
 	// Rebase onto the latest base branch and rerun the checks before pushing.
@@ -167,12 +171,14 @@ func publish(r *Run) Out {
 			return Fail
 		}
 		c.Feedback = fmt.Sprintf("rebase onto %s changed the tree (%s -> %s); re-check and re-review required", base, reviewedTree, afterTree)
+		c.CommitSHA = ""
 		_ = r.UpdateRecord(func(rec *RunRecord) {
 			rec.CandidateTree = ""
 			rec.ReviewedTree = ""
 			rec.DiffArtifact = ""
 			rec.DiffHash = ""
 			rec.PRHead = ""
+			rec.CommitSHA = ""
 			if rec.Annotations == nil {
 				rec.Annotations = map[string]any{}
 			}
@@ -202,8 +208,10 @@ func publish(r *Run) Out {
 		return Fail
 	}
 	prHead, _ := git(r, "rev-parse", "HEAD")
+	c.CommitSHA = prHead
 	_ = r.UpdateRecord(func(rec *RunRecord) {
 		rec.PRHead = prHead
+		rec.CommitSHA = prHead
 	})
 	r.Event(map[string]any{"event": "pushed", "branch": branch, "commit": prHead, "pr_head": prHead, "tree": reviewedTree})
 

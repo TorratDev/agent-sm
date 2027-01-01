@@ -240,6 +240,13 @@ func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch 
 		}
 	}
 	ro(files)
+	if profile.FieldGuideDir != "" {
+		fgDir, err := validateFieldGuideDirRuntime(profile.FieldGuideDir, repo)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--dir", fieldGuideMount, "--ro-bind", fgDir, fieldGuideMount)
+	}
 	if scratch.Host != "" {
 		guest := scratch.Guest
 		if guest == "" {
@@ -319,6 +326,13 @@ func podmanArgs(profile Profile, repo, files string, writable bool, scratch Scra
 			dst = "/root/" + filepath.ToSlash(rel)
 		}
 		p = append(p, "-v", d+":"+dst+":ro")
+	}
+	if profile.FieldGuideDir != "" {
+		fgDir, err := validateFieldGuideDirRuntime(profile.FieldGuideDir, repo)
+		if err != nil {
+			return nil, err
+		}
+		p = append(p, "-v", fgDir+":"+fieldGuideMount+":ro")
 	}
 	// Linked files: the worktree's symlinks point at host paths the container cannot follow, and a
 	// hard link would let a writable step change the main checkout's copy, so mount each read-only.

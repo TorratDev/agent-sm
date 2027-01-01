@@ -49,8 +49,10 @@ const (
 	// Diagnose is an agent step outside the graph: the page runs it on a failed run's logs to say why.
 	Diagnose = numStates + 1
 	// Resolve is an agent step outside the graph: publish runs it when the rebase conflicts.
-	Resolve  = numStates + 2
-	numSteps = numStates + 3
+	Resolve = numStates + 2
+	// Distill is an agent step outside the graph: proposes Field Guide rule updates from curated session evidence.
+	Distill  = numStates + 3
+	numSteps = numStates + 4
 )
 
 func (s State) String() string { return steps[s].Name }
@@ -101,6 +103,7 @@ type Step struct {
 	Schema string // JSON schema of the result; must match the struct the step decodes into
 	Model  string // default model; SM_MODEL_<STATE> (e.g. SM_MODEL_PLAN=haiku) or the page's choice overrides
 	Edit   bool   // the step may edit files
+	Tools  string // optional explicit pi --tools override; empty uses default
 }
 
 // Read-only shell commands every agent step may run, so a batched call is not denied for an `ls`.
@@ -161,6 +164,10 @@ func init() { // not a composite literal at package level: the step functions re
 			Role: "resolver", Model: piWorkModel, // merging two edits of one file is a small text job
 			Schema: `{"type":"object","properties":{"status":{"enum":["resolved","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}`,
 			Edit:   true},
+		Distill: {Name: "distill", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
+			Role: "distiller", Model: piDecisionModel,
+			Tools:  "read,grep,find,ls",
+			Schema: `{"type":"object","properties":{"status":{"enum":["proposals","none","blocked"]},"proposals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"target":{"type":"string"},"action":{"enum":["add","update","remove"]},"rationale":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"},"minItems":1},"proposed_text":{"type":"string"}},"required":["id","target","action","rationale","evidence","proposed_text"],"additionalProperties":false}}},"required":["status","proposals"],"additionalProperties":false}`},
 	}
 	var schema map[string]any
 	var proposal map[string]any
@@ -307,6 +314,7 @@ type Ctx struct {
 	Verification    string
 	Merged          bool   // publish merged the PR
 	PR              string // the PR number publish opened, for the follow-up note
+	CommitSHA       string `json:"commit_sha,omitempty"` // final commit SHA from publish
 	Partial         bool   // the last execute said "partial"; the PASS review then sets it from its remaining list, and the run files a follow-up when true
 	Units           []Unit // plan -> investigate: one session per unit, each sized for about 30 minutes
 	UnitIdx         int
@@ -1375,6 +1383,13 @@ func runMain(sb SandboxConfig) {
 		}
 		return
 	}
+	if len(args) >= 2 && args[0] == "distill" {
+		if err := distillCLI(rootCtx, prof, sb, args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(args) > 0 && args[0] == "issues" {
 		if err := issuesCLI(rootCtx, prof, args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -1567,6 +1582,9 @@ func runMain(sb SandboxConfig) {
 	}
 	exit := run(r, start)
 	followUp(r, exit)
+	if err := writeSessionMarkdown(r, exit, time.Now().UTC()); err != nil {
+		r.Event(map[string]any{"event": "session-md-error", "err": err.Error()})
+	}
 	if prof.Management.Mode == "service" && exit != Ready {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		m, err := newManager(ctx, c.Repo, prof)

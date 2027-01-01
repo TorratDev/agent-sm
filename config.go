@@ -26,6 +26,7 @@ type Profile struct {
 	TimeoutMinutes float64             `json:"timeout_minutes"`
 	Commands       map[string][]string `json:"commands,omitempty"`
 	NotesDir       string              `json:"notes_dir,omitempty"`
+	FieldGuideDir  string              `json:"field_guide_dir,omitempty"`
 	PromptsDir     string              `json:"prompts_dir,omitempty"` // operator-owned overlay directory, outside the target checkout
 	AddDirs        []string            `json:"add_dirs,omitempty"`
 	Links          []string            `json:"links,omitempty"` // gitignored repo files symlinked into each worktree, e.g. a ROM dump
@@ -153,6 +154,9 @@ func loadProfile(path string) (Profile, error) {
 		if p.NotesDir != "" {
 			p.NotesDir = profilePath(filepath.Dir(abs), p.NotesDir)
 		}
+		if p.FieldGuideDir != "" && strings.TrimSpace(p.FieldGuideDir) != "" {
+			p.FieldGuideDir = profilePath(filepath.Dir(abs), p.FieldGuideDir)
+		}
 		if p.PromptsDir != "" {
 			p.PromptsDir = profilePath(filepath.Dir(abs), p.PromptsDir)
 		}
@@ -190,6 +194,16 @@ func loadProfile(path string) (Profile, error) {
 	if v := os.Getenv("SM_NOTES_DIR"); v != "" {
 		var err error
 		p.NotesDir, err = filepath.Abs(v)
+		if err != nil {
+			return p, err
+		}
+	}
+	if v, ok := os.LookupEnv("SM_FIELD_GUIDE_DIR"); ok {
+		if strings.TrimSpace(v) == "" {
+			return p, fmt.Errorf("SM_FIELD_GUIDE_DIR must not be blank")
+		}
+		var err error
+		p.FieldGuideDir, err = filepath.Abs(v)
 		if err != nil {
 			return p, err
 		}
@@ -273,6 +287,11 @@ func (p Profile) validateFor(managementOnly bool) error {
 		}
 		if !st.IsDir() {
 			return fmt.Errorf("notes_dir must be a directory")
+		}
+	}
+	if p.FieldGuideDir != "" {
+		if _, err := validateFieldGuideDir(p.FieldGuideDir); err != nil {
+			return err
 		}
 	}
 	if p.PromptsDir != "" {
