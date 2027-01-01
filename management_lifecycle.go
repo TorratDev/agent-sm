@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -473,12 +474,18 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 func (m *manager) watch(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	emit := func(kv map[string]any) {
+		kv["t"] = time.Now().UTC().Format(time.RFC3339)
+		if b, err := json.Marshal(kv); err == nil {
+			fmt.Fprintln(os.Stderr, string(b))
+		}
+	}
 	for {
 		if err := m.resume(ctx); err != nil && ctx.Err() == nil {
-			logEvent(map[string]any{"event": "management-recovery-pending", "err": err.Error()})
+			emit(map[string]any{"event": "management-recovery-pending", "err": err.Error()})
 		}
 		if err := m.reconcile(ctx, 0, false); err != nil && ctx.Err() == nil {
-			logEvent(map[string]any{"event": "management-pending", "err": err.Error()})
+			emit(map[string]any{"event": "management-pending", "err": err.Error()})
 		}
 
 		select {

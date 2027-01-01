@@ -97,23 +97,22 @@ func TestProfileResolution(t *testing.T) {
 func TestQueuedProfile(t *testing.T) {
 	p := defaultProfile("pi")
 	p.Checks = []string{"true"}
-	useProfile(t, p)
-	got, err := queuedProfile(runRequest{Provider: "pi", Budget: "150", Models: map[string]string{"execute": "chosen-model"}})
+	got, err := queuedProfile(runRequest{Provider: "pi", Budget: "150", Models: map[string]string{"execute": "chosen-model"}}, p)
 	if err != nil || got.Models["execute"] != "chosen-model" || got.SessionLimit != 150 {
 		t.Fatalf("queued overrides: %+v %v", got, err)
 	}
-	if len(settings.Models) != 0 || settings.SessionLimit != 2 {
+	if len(p.Models) != 0 || p.SessionLimit != 2 {
 		t.Fatal("queue mutated the server's profile")
 	}
 	for _, req := range []runRequest{
 		{Budget: "0"}, {Budget: "-1"}, {Budget: "NaN"},
 		{Models: map[string]string{"check": "model"}},
 	} {
-		if _, err := queuedProfile(req); err == nil {
+		if _, err := queuedProfile(req, p); err == nil {
 			t.Errorf("accepted invalid queued override %+v", req)
 		}
 	}
-	got, err = queuedProfile(runRequest{Provider: "pi"})
+	got, err = queuedProfile(runRequest{Provider: "pi"}, p)
 	if err != nil || got.Provider != "pi" || got.SessionLimit != 2 || got.RunLimit != 20 {
 		t.Fatalf("provider selection: %+v %v", got, err)
 	}
@@ -122,16 +121,15 @@ func TestQueuedProfile(t *testing.T) {
 func TestQueuedLanguageProfile(t *testing.T) {
 	p := defaultProfile("pi")
 	p.Checks = []string{"true"}
-	useProfile(t, p)
-	got, err := queuedProfile(runRequest{Language: "go", Provider: "pi"})
+	got, err := queuedProfile(runRequest{Language: "go", Provider: "pi"}, p)
 	if err != nil || got.Provider != "pi" || len(got.Checks) != 3 || !strings.Contains(got.Checks[0], "gofmt") {
 		t.Fatalf("Go profile selection: %+v %v", got, err)
 	}
-	got, err = queuedProfile(runRequest{Language: "dotnet", Provider: "pi"})
+	got, err = queuedProfile(runRequest{Language: "dotnet", Provider: "pi"}, p)
 	if err != nil || len(got.TestReports) != 1 || !strings.HasPrefix(got.Checks[0], "dotnet build") {
 		t.Fatalf(".NET profile selection: %+v %v", got, err)
 	}
-	if _, err := queuedProfile(runRequest{Language: "python"}); err == nil {
+	if _, err := queuedProfile(runRequest{Language: "python"}, p); err == nil {
 		t.Fatal("accepted an unknown language profile")
 	}
 }
@@ -171,8 +169,8 @@ func TestCanonicalRepo(t *testing.T) {
 
 func TestRunScratchSeparatesRepositories(t *testing.T) {
 	t.Setenv("SM_SCRATCH_ROOT", t.TempDir())
-	a := runScratch("/work/first", 12)
-	b := runScratch("/work/second", 12)
+	a := runScratch(RunID{Repo: "/work/first", Issue: 12})
+	b := runScratch(RunID{Repo: "/work/second", Issue: 12})
 	if a == b || filepath.Base(a) != "12" || filepath.Base(b) != "12" {
 		t.Fatalf("repository scratch paths collided or lost issue id: %q, %q", a, b)
 	}
@@ -302,17 +300,17 @@ func TestQueuedProfileAutoDetectsRepo(t *testing.T) {
 	rustDir := t.TempDir()
 	writeFile(t, filepath.Join(rustDir, "Cargo.toml"), "[workspace]\n", 0o644)
 
-	got, err := queuedProfile(runRequest{Repo: rustDir})
+	got, err := queuedProfile(runRequest{Repo: rustDir}, p)
 	if err != nil || got.Checks[0] != "go vet ./..." {
 		t.Fatalf("a configured server must keep its checks: %+v %v", got.Checks, err)
 	}
 	autoSettings = true
 	t.Cleanup(func() { autoSettings = false })
-	got, err = queuedProfile(runRequest{Repo: rustDir})
+	got, err = queuedProfile(runRequest{Repo: rustDir}, p)
 	if err != nil || !strings.HasPrefix(got.Checks[0], "cargo fmt") {
 		t.Fatalf("a no-config server must detect the queued repo: %+v %v", got.Checks, err)
 	}
-	got, err = queuedProfile(runRequest{Repo: rustDir, Language: "server"})
+	got, err = queuedProfile(runRequest{Repo: rustDir, Language: "server"}, p)
 	if err != nil || got.Checks[0] != "go vet ./..." {
 		t.Fatalf("language=server must keep the server checks: %+v %v", got.Checks, err)
 	}
@@ -346,9 +344,10 @@ func TestSnapshotDoesNotReadChangedEnvironment(t *testing.T) {
 }
 
 func TestGenericPrompts(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
+	p := defaultProfile("pi")
+	r := testRun(t, p, &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1}, "")
 	for _, state := range []State{Plan, Investigate, Execute, Review} {
-		prompt := rolePrompt(state) + dispatch(&Ctx{}, steps[state].Role, "")
+		prompt := rolePrompt(p, r.Step(state)) + dispatch(r, state, "")
 		for _, legacy := range []string{"rust-mm", "Ghidra", "rescue-re", "cargo fmt", "py-desmume"} {
 			if strings.Contains(prompt, legacy) {
 				t.Errorf("%v contains %s", state, legacy)
@@ -362,12 +361,11 @@ func TestTranscriptConfiguration(t *testing.T) {
 	if err != nil || !p.Transcripts {
 		t.Fatalf("profile transcript opt-in = %+v, %v", p, err)
 	}
-	useProfile(t, p)
 	enabled, disabled := true, false
 	for _, override := range []*bool{nil, &disabled, &enabled} {
-		got, err := queuedProfile(runRequest{Transcripts: override})
+		got, err := queuedProfile(runRequest{Transcripts: override}, p)
 		want := override == nil || *override
-		if err != nil || got.Transcripts != want || !settings.Transcripts {
+		if err != nil || got.Transcripts != want || !p.Transcripts {
 			t.Fatalf("queue opt-in = %+v, %v; want %v", got, err, want)
 		}
 		if snap := queueSnapshot(&Runner{repo: t.TempDir()}, got); snap["transcripts"] != want {
@@ -452,12 +450,10 @@ if [ "$SM_TEST_MODE" = "failure" ]; then exit 1; fi
 					raw, stderr = "", ""
 				}
 				t.Setenv("SM_TEST_STDOUT", raw)
-				oldEvents := eventsPath
-				eventsPath = filepath.Join(scratch, "events.jsonl")
-				t.Cleanup(func() { eventsPath = oldEvents })
-				c := &Ctx{Repo: dir, Scratch: scratch}
+				c := &Ctx{Repo: dir, Scratch: scratch, Issue: 1}
+				r := testRun(t, p, c, filepath.Join(dir, "stats.jsonl"))
 				for attempt := 0; attempt < 2; attempt++ {
-					got := agent(c, Review, "exact prompt\nwith newline", new(any))
+					got := agent(r, Review, "exact prompt\nwith newline", new(any))
 					want := Ok
 					// missing-messages stays Ok: a capture gap is logged, never fails the step.
 					if mode == "malformed" || mode == "failure" || mode == "startup" {
@@ -532,16 +528,14 @@ func TestTranscriptIOFailure(t *testing.T) {
 	dir := t.TempDir()
 	p := defaultProfile("pi")
 	p.Transcripts = true
-	useProfile(t, p)
-	oldEvents := eventsPath
-	eventsPath = filepath.Join(dir, "events.jsonl")
-	t.Cleanup(func() { eventsPath = oldEvents })
+	eventsPath := filepath.Join(dir, "events.jsonl")
 	writeFile(t, filepath.Join(dir, "transcripts"), "not a directory", 0o600)
 	// Capture is diagnostics: when it cannot be opened the step still runs, and the failure is logged.
 	marker := filepath.Join(dir, "started")
 	writeFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\ntouch '"+marker+"'\n", 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	agent(&Ctx{Repo: dir, Scratch: dir}, Review, "test", new(any))
+	r := testRun(t, p, &Ctx{Repo: dir, Scratch: dir, Issue: 1}, filepath.Join(dir, "stats.jsonl"))
+	agent(r, Review, "test", new(any))
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("capture failure stopped the step from running")
 	}
@@ -549,7 +543,7 @@ func TestTranscriptIOFailure(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), "transcript-error") {
 		t.Fatalf("capture error not surfaced: %s, %v", b, err)
 	}
-	capture, err := newTranscript(&Ctx{Repo: dir, Scratch: t.TempDir()}, Review)
+	capture, err := newTranscript(testRun(t, p, &Ctx{Repo: dir, Scratch: t.TempDir(), Issue: 1}, ""), Review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,9 +567,9 @@ func TestTranscriptIOFailure(t *testing.T) {
 }
 
 func TestCheckCommandDropsRunSettings(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
 	t.Setenv("SM_BUDGET", "7")
-	out, err := checkCommand(t.TempDir(), `echo "budget=$SM_BUDGET scratch=$SM_SCRATCH"`, "SM_SCRATCH=/s")
+	r := testRun(t, defaultProfile("pi"), &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1}, "")
+	out, err := checkCommand(r, t.TempDir(), `echo "budget=$SM_BUDGET scratch=$SM_SCRATCH"`, "SM_SCRATCH=/s")
 	if err != nil || strings.TrimSpace(out) != "budget= scratch=/s" {
 		t.Fatalf("check saw the run's settings or lost its own: %q, %v", out, err)
 	}
@@ -585,9 +579,9 @@ func TestCheckCommandsAndReports(t *testing.T) {
 	dir := t.TempDir()
 	p := defaultProfile("pi")
 	p.TimeoutMinutes = .001
-	useProfile(t, p)
+	r := testRun(t, p, &Ctx{Repo: dir, Scratch: t.TempDir(), Issue: 1}, "")
 	start := time.Now()
-	if _, err := checkCommand(dir, "sleep 300"); err == nil || time.Since(start) > 3*time.Second {
+	if _, err := checkCommand(r, dir, "sleep 300"); err == nil || time.Since(start) > 3*time.Second {
 		t.Fatalf("check timeout failed: %v", err)
 	}
 	for _, counters := range []string{`total="0" executed="0" passed="0"`, `total="2" executed="1" passed="1"`, `total="2" executed="2" passed="1"`} {
@@ -606,16 +600,22 @@ func TestCheckCommandsAndReports(t *testing.T) {
 }
 
 func TestUnknownUsageStopsRun(t *testing.T) {
-	fake(t, map[State]func(*Ctx) Out{Plan: func(c *Ctx) Out { c.CostUnknown++; return Direct }})
-	if exit := run(&Ctx{RunBudget: 20, Scratch: t.TempDir()}, Prepare); exit != GaveUp {
+	table := fake(t, map[State]func(*Run) Out{Plan: func(r *Run) Out {
+		r.Budget.Spend(0, false)
+		return Direct
+	}})
+	p := defaultProfile("pi")
+	p.RunLimit = 20
+	r := testRun(t, p, &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1, RunBudget: 20}, "")
+	r.Steps = table
+	if exit := run(r, Prepare); exit != GaveUp {
 		t.Fatalf("unknown usage continued: %v", exit)
 	}
 }
 
 func TestMain(m *testing.M) {
-	sandboxOff = true // fake agents are sh scripts on the host; sandbox_test.go covers the sandbox
 	if os.Getenv("AGENT_SM_TEST_HELPER") == "1" {
-		main()
+		runMain(SandboxConfig{Off: true})
 		os.Exit(0)
 	}
 	// A run's checks inherit its SM_* settings (SM_BUDGET overrides session_limit), so drop them;
@@ -635,7 +635,7 @@ func TestPrepareStopsOnBrokenBaseAndFilesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"}, {"remote", "add", "origin", repo}} {
-		if out, err := sh(repo, "git", args...); err != nil {
+		if out, err := shWithProfile(Profile{}, context.Background(), repo, "git", args...); err != nil {
 			t.Fatalf("%s %v", out, err)
 		}
 	}
@@ -657,25 +657,23 @@ esac
 	p := defaultProfile("pi")
 	p.Base = "main"
 	p.Checks = []string{"printf 'E%s duplicate\\n' 0034; head -c 9000 /dev/zero | tr '\\0' x; false"} // marker first, then more than the 4000-byte tail
-	useProfile(t, p)
 	var scratch string
-	run := func(body, existing string) (Out, string) {
+	runPrep := func(ctx context.Context, body, existing string) (Out, string) {
 		os.Remove(calls)
 		t.Setenv("SM_TEST_BODY", body)
 		t.Setenv("SM_TEST_EXISTING", existing)
 		testGit(t, repo, "checkout", "-q", "main")
-		sh(repo, "git", "branch", "-D", "sm/issue-5")
+		shWithProfile(Profile{}, context.Background(), repo, "git", "branch", "-D", "sm/issue-5")
 		scratch = t.TempDir()
 		c := &Ctx{Repo: repo, Issue: 5, Level: levelPR, Scratch: scratch}
-		o := prepare(c)
+		r := testRun(t, p, c, "")
+		r.Root = ctx
+		o := prepare(r)
 		b, _ := os.ReadFile(calls)
 		return o, string(b)
 	}
 	runDir := t.TempDir()
-	savedEvents := eventsPath
-	eventsPath = filepath.Join(runDir, "events.jsonl")
-	o, got := run("only docs", "")
-	eventsPath = savedEvents
+	o, got := runPrep(context.Background(), "only docs", "")
 	if o != Fail || strings.Contains(got, "issue create") || strings.Contains(got, "issue comment") {
 		t.Fatalf("a broken base must stop the run and file nothing: %v\n%s", o, got)
 	}
@@ -687,38 +685,35 @@ esac
 	t.Setenv("OPENCODE_API_KEY", "")
 	os.WriteFile(filepath.Join(runDir, "diagnosis.json"), []byte(`{"exit":"errored","kind":"bug","title":"fmt fails on main","body":"b"}`), 0o644)
 	os.Remove(calls)
-	if url, err := fileDiagnosis(runDir, repo, 5); err != nil || url != "https://example/issues/9" {
+	if url, err := fileDiagnosis(context.Background(), p, runDir, repo, 5); err != nil || url != "https://example/issues/9" {
 		t.Fatalf("fileDiagnosis = %q, %v", url, err)
 	}
 	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), fixesBaseMarker) {
 		t.Fatalf("a base bug filed from a diagnosis needs %q:\n%s", fixesBaseMarker, b)
 	}
-	if o, got = run("fix it\\n"+fixesBaseMarker, ""); o != Ok || strings.Contains(got, "issue create") {
+	if o, got = runPrep(context.Background(), "fix it\\n"+fixesBaseMarker, ""); o != Ok || strings.Contains(got, "issue create") {
 		t.Fatalf("the bug's own run must skip the base check: %v\n%s", o, got)
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	saved := runCtx
-	runCtx = cancelled
-	o, got = run("only docs", "")
-	runCtx = saved
+	o, got = runPrep(cancelled, "only docs", "")
 	if o != Fail || strings.Contains(got, "issue create") || strings.Contains(got, "issue comment") {
 		t.Fatalf("a check that never ran must not file anything: %v\n%s", o, got)
 	}
 	ran := filepath.Join(dir, "check-ran")
-	settings.Checks = []string{"echo x >> " + ran}
+	p.Checks = []string{"echo x >> " + ran}
 	for i := 0; i < 2; i++ {
-		if o, got = run("only docs", ""); o != Ok {
+		if o, got = runPrep(context.Background(), "only docs", ""); o != Ok {
 			t.Fatalf("passing base run %d: %v\n%s", i, o, got)
 		}
 	}
 	if b, _ := os.ReadFile(ran); string(b) != "x\n" {
 		t.Fatalf("a base tree that passed must not be checked again, check ran %q", b)
 	}
-	settings.Checks = []string{"false"} // the full list would fail; base_checks alone guards the base
-	settings.BaseChecks = []string{"echo y >> " + ran}
-	settings.TestReports = []string{"*.trx"}
-	if o, got = run("only docs", ""); o != Ok {
+	p.Checks = []string{"false"} // the full list would fail; base_checks alone guards the base
+	p.BaseChecks = []string{"echo y >> " + ran}
+	p.TestReports = []string{"*.trx"}
+	if o, got = runPrep(context.Background(), "only docs", ""); o != Ok {
 		t.Fatalf("base_checks must replace checks on the base: %v\n%s", o, got)
 	}
 	if b, _ := os.ReadFile(ran); string(b) != "x\ny\n" {
@@ -733,16 +728,16 @@ func TestQueuedCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"}} {
-		if out, err := sh(repo, "git", args...); err != nil {
+		if out, err := shWithProfile(Profile{}, context.Background(), repo, "git", args...); err != nil {
 			t.Fatalf("%s %v", out, err)
 		}
 	}
-	if out, err := sh(repo, "git", "checkout", "-q", "-b", "feature"); err != nil {
+	if out, err := shWithProfile(Profile{}, context.Background(), repo, "git", "checkout", "-q", "-b", "feature"); err != nil {
 		t.Fatalf("%s %v", out, err)
 	}
 	writeFile(t, filepath.Join(repo, "base-marker.txt"), "feature branch", 0o644)
 	for _, args := range [][]string{{"add", "base-marker.txt"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "feature"}, {"checkout", "-q", "main"}, {"remote", "add", "origin", repo}} {
-		if out, err := sh(repo, "git", args...); err != nil {
+		if out, err := shWithProfile(Profile{}, context.Background(), repo, "git", args...); err != nil {
 			t.Fatalf("%s %v", out, err)
 		}
 	}
@@ -783,7 +778,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &Runner{repo: repo, self: self, stats: filepath.Join(dir, "stats.jsonl")}
+	r := &Runner{repo: repo, self: self, stats: filepath.Join(dir, "stats.jsonl"), profile: p, sandbox: SandboxConfig{Off: true}, root: context.Background()}
 	j := Job{Issue: 1, Provider: "pi", Profile: &p}
 	r.runOne(&j)
 	if j.Err != "" || j.Exit != "ready" {
@@ -795,7 +790,7 @@ esac
 	if _, err := os.Stat(filepath.Join(j.Worktree, "base-marker.txt")); err != nil {
 		t.Fatal("run started from configured main instead of declared feature base")
 	}
-	staged, err := sh(j.Worktree, "git", "diff", "--cached", "--name-only")
+	staged, err := shWithProfile(Profile{}, context.Background(), j.Worktree, "git", "diff", "--cached", "--name-only")
 	if err != nil || strings.TrimSpace(staged) != "outcome.txt" {
 		t.Fatalf("staged result: %q %v", staged, err)
 	}
@@ -818,13 +813,13 @@ esac
 	if b, err := os.ReadFile(filepath.Join(j.scratch(), "events.jsonl")); err != nil || string(b) != string(firstEvents) {
 		t.Fatal("retry replaced the previous run's events")
 	}
-	if latest, issue := latestRun(runScratch(repo, 1)); latest != retry.scratch() || issue != "1" {
-		t.Fatalf("latest attempt = %s, issue = %s", latest, issue)
+	if _, latest := latestRun(filepath.Dir(runScratch(RunID{Repo: canonicalMainRepo(repo), Issue: 1}))); latest != retry.scratch() {
+		t.Fatalf("latest attempt = %s, want %s", latest, retry.scratch())
 	}
 	direct := Job{Issue: 1, Repo: repo, Provider: "pi", Profile: &p}
 	directScratch := t.TempDir()
 	cmd := exec.Command(self, repo, "1")
-	cmd.Env = append(childEnv(&direct, r.stats), "SM_SCRATCH="+directScratch, "SM_EVENTS="+filepath.Join(directScratch, "events.jsonl"))
+	cmd.Env = append(childEnv(&direct, r.stats, p), "SM_SCRATCH="+directScratch, "SM_EVENTS="+filepath.Join(directScratch, "events.jsonl"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("direct CLI retry: %v: %s", err, out)
 	}
@@ -864,7 +859,7 @@ func TestChecksPreserveCandidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := t.TempDir()
 			for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"}} {
-				if out, err := sh(repo, "git", args...); err != nil {
+				if out, err := shWithProfile(Profile{}, context.Background(), repo, "git", args...); err != nil {
 					t.Fatalf("%s %v", out, err)
 				}
 			}
@@ -872,9 +867,8 @@ func TestChecksPreserveCandidate(t *testing.T) {
 			p := defaultProfile("pi")
 			p.Checks = []string{tc.command}
 			p.Format = tc.format
-			useProfile(t, p)
-			c := &Ctx{Repo: repo, Scratch: t.TempDir(), Files: []string{"allowed name.txt"}}
-			if got := check(c); got != tc.want {
+			c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Files: []string{"allowed name.txt"}}
+			if got := check(testRun(t, p, c, "")); got != tc.want {
 				t.Fatalf("got %v want %v: %s", got, tc.want, c.Feedback)
 			}
 			if tc.want == Pass && !strings.Contains(c.CheckOut, "$ "+tc.command+"\nWARN shown\n") {
@@ -926,7 +920,7 @@ esac
 	} {
 		t.Setenv("SM_TEST_STATE", tc.state)
 		t.Setenv("SM_TEST_PRS", tc.prs)
-		if got := handledElsewhere(&Ctx{Repo: dir, Issue: 5, Branch: tc.branch, Scratch: t.TempDir()}); got != tc.want {
+		if got := handledElsewhere(testRun(t, defaultProfile("pi"), &Ctx{Repo: dir, Issue: 5, Branch: tc.branch, Scratch: t.TempDir()}, "")); got != tc.want {
 			t.Errorf("%+v: got %q", tc, got)
 		}
 	}

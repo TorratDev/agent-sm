@@ -27,18 +27,18 @@ import (
 var promptFS embed.FS
 
 // rolePrompt is the RTK rule followed by the step's role prompt (prompts/*.md).
-func rolePrompt(s State) string {
+func rolePrompt(p Profile, st Step) string {
 	rtk, _ := promptFS.ReadFile("prompts/rtk.md")
 	dir := "prompts/generic/"
-	if settings.Legacy {
+	if p.Legacy {
 		dir = "prompts/"
 	}
-	role, _ := promptFS.ReadFile(dir + steps[s].Role + ".md")
+	role, _ := promptFS.ReadFile(dir + st.Role + ".md")
 	text := string(rtk) + "\n\n" + string(role)
-	if settings.Legacy { // SM_PROBE_PYTHON belongs to legacy profiles only
-		text = strings.ReplaceAll(text, defaultProbePython, probePython())
+	if p.Legacy { // SM_PROBE_PYTHON belongs to legacy profiles only
+		text = strings.ReplaceAll(text, defaultProbePython, probePython(p))
 	}
-	if settings.Management.Mode == "service" {
+	if p.Management.Mode == "service" {
 		text += "\n\nThe service supplies tracker context and owns all GitHub/Jira operations. Do not run tracker commands or skills. Only when decomposition is needed, you may include an issue_plan matching the supplied result schema (its items must have 1 to 100 entries; omit issue_plan rather than sending an empty list); it is an unapproved proposal, never an instruction to apply changes. In issue_plan, parent and depends_on are local item ids from the same plan, never issue numbers. To attach tasks to the dispatched issue, add a story item with its number set to that issue's number and make the tasks children of that story's local id."
 	}
 	return text
@@ -88,10 +88,11 @@ const (
 	Timeout    // agent session killed at SM_TIMEOUT
 	OverBudget // agent session stopped by its budget (SM_BUDGET, or what is left of SM_RUN_BUDGET)
 	Cancelled  // run stopped by SIGINT or SIGTERM
+	ReReview   // publish rebase/conflict resolution modified the reviewed tree
 	numOuts
 )
 
-var outNames = [numOuts]string{"ok", "blocked", "pass", "fail", "direct", "more", "split", "escalate", "invalid", "timeout", "over-budget", "cancelled"}
+var outNames = [numOuts]string{"ok", "blocked", "pass", "fail", "direct", "more", "split", "escalate", "invalid", "timeout", "over-budget", "cancelled", "re-review"}
 
 func (o Out) String() string { return outNames[o] }
 
@@ -111,7 +112,7 @@ const (
 // its role prompt, output schema, tool allow list and model.
 type Step struct {
 	Name string
-	Run  func(*Ctx) Out
+	Run  func(*Run) Out
 	Outs []Out // results outside this set panic; next() is tested against it
 	// Agent steps only (Role != ""):
 	Role   string // prompts/<Role>.md
@@ -128,8 +129,8 @@ const shRead = "Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(ls:*),Bash(cat:*),Ba
 // Windows' Scripts\python.exe layout.
 const defaultProbePython = "~/venvs/desmume/bin/python"
 
-func probePython() string {
-	if !settings.Legacy {
+func probePython(p Profile) string {
+	if !p.Legacy {
 		return defaultProbePython
 	}
 	if v := os.Getenv("SM_PROBE_PYTHON"); v != "" {
@@ -139,13 +140,13 @@ func probePython() string {
 }
 
 // shProbe is what a legacy probe run needs: the probe interpreter and a few shell helpers.
-func shProbe() string {
-	return "Bash(" + probePython() + ":*),Bash(python3:*),Bash(python:*),Bash(export:*),Bash(mkdir:*),Bash(sha1sum:*),Bash(shasum:*)"
+func shProbe(p Profile) string {
+	return "Bash(" + probePython(p) + ":*),Bash(python3:*),Bash(python:*),Bash(export:*),Bash(mkdir:*),Bash(sha1sum:*),Bash(shasum:*)"
 }
 
 // stepModel is the model a step runs on: SM_MODEL_<STATE> if set, else the step's default.
-func stepModel(st Step) string {
-	return settings.model(st)
+func stepModel(p Profile, st Step) string {
+	return p.model(st)
 }
 
 var steps [numSteps]Step
@@ -167,7 +168,7 @@ func init() { // not a composite literal at package level: the step functions re
 		Review: {Name: "review", Run: review, Outs: []Out{Pass, Fail, Split, Escalate, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "reviewer", Model: piDecisionModel,
 			Schema: `{"type":"object","properties":{"verdict":{"enum":["PASS","REVISE","SPLIT","ESCALATE"]},"reasons":{"type":"array","items":{"type":"string"}},"remaining":{"type":"array","items":{"type":"string"}}},"required":["verdict","reasons"],"additionalProperties":false}`},
-		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled}},
+		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled, ReReview}},
 		Summarize: {Name: "summarize", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "summarizer", Model: piWorkModel,
 			Schema: `{"type":"object","properties":{"body":{"type":"string"}},"required":["body"],"additionalProperties":false}`},
@@ -291,6 +292,8 @@ func next(s State, o Out, visits [numStates]int) Next {
 			return done(GaveUp)
 		case Fail:
 			return done(Errored)
+		case ReReview:
+			return goTo(Check)
 		}
 	}
 	panic(fmt.Sprintf("no transition for state=%v out=%v", s, o))
@@ -340,33 +343,6 @@ type Ctx struct {
 	Comments        string
 }
 
-// runCtx is cancelled by SIGINT or SIGTERM (set in main); agent sessions end with it.
-var runCtx = context.Background()
-
-func logEvent(kv map[string]any) {
-	kv["t"] = time.Now().UTC().Format(time.RFC3339) // the board shows how long a run took
-	b, _ := json.Marshal(kv)
-	fmt.Fprintln(os.Stderr, string(b))
-	if eventsPath != "" { // the live view reads this file
-		if f, err := os.OpenFile(eventsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			f.Write(append(b, '\n'))
-			f.Close()
-		}
-	}
-}
-
-func sh(dir, name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	if name == "gh" && settings.Management.Mode == "service" {
-		cmd.Env = serviceEnv()
-	}
-	cmd.Dir = dir
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
-	err := cmd.Run()
-	return buf.String(), err
-}
-
 // gitOutput runs git with stdout separated from stderr, so warnings never pollute -z path lists.
 func gitOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
@@ -391,6 +367,8 @@ func tail(s string, n int) string {
 // (default stats.jsonl under the run history) and echoed in the step log.
 type Stats struct {
 	T             string         `json:"t"`    // when the session ended, so history can be queried by time
+	RunID         string         `json:"run_id,omitempty"`
+	Attempt       int            `json:"attempt"`
 	Repo          string         `json:"repo"` // which repository the run was in; one stats file holds them all
 	Provider      string         `json:"provider,omitempty"`
 	UsageUnknown  bool           `json:"usage_unknown,omitempty"`
@@ -428,17 +406,6 @@ func statsFile() string {
 	return filepath.Join(scratchRoot(), "stats.jsonl")
 }
 
-func writeStats(st *Stats) {
-	st.T = time.Now().UTC().Format(time.RFC3339)
-	b, _ := json.Marshal(st)
-	path := statsFile()
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		f.Write(append(b, '\n'))
-		f.Close()
-	}
-}
-
 // builtin turns an allow list like "Read,Bash(git log:*)" into the tool names "Read,Bash".
 func builtin(allow string) string {
 	seen := map[string]bool{}
@@ -457,99 +424,111 @@ func issueText(c *Ctx) string {
 	return fmt.Sprintf("Issue #%d: %s\n\n%s", c.Issue, c.Title, c.Body)
 }
 
-func prepare(c *Ctx) Out {
-	if out, err := sh(c.Repo, "git", "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
-		logEvent(map[string]any{"event": "prepare", "err": "working tree not clean"})
+func prepare(r *Run) Out {
+	c := r.Ctx
+	if out, err := r.Sh(c.Repo, "git", "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+		r.Event(map[string]any{"event": "prepare", "err": "working tree not clean"})
 		return Fail
 	}
-	out, err := sh(c.Repo, "gh", "issue", "view", strconv.Itoa(c.Issue), "--json", "title,body,url")
+	out, err := r.Sh(c.Repo, "gh", "issue", "view", strconv.Itoa(c.Issue), "--json", "title,body,url")
 	var iss struct{ Title, Body, URL string }
 	if err != nil || json.Unmarshal([]byte(out), &iss) != nil {
-		logEvent(map[string]any{"event": "prepare", "err": "gh issue view failed", "out": tail(out, 500)})
+		r.Event(map[string]any{"event": "prepare", "err": "gh issue view failed", "out": tail(out, 500)})
 		return Fail
 	}
 	c.Title, c.Body = iss.Title, iss.Body
 	c.IssueURL = iss.URL
 	meta, err := issueMetadata(c.Body)
 	if err != nil {
-		logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+		r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 		return Fail
 	}
 	if c.Base != "" && meta.Base != "" && c.Base != meta.Base {
-		logEvent(map[string]any{"event": "prepare", "err": "issue base changed after worktree creation"})
+		r.Event(map[string]any{"event": "prepare", "err": "issue base changed after worktree creation"})
 		return Fail
 	}
-	c.Base = settings.Base
+	c.Base = r.Profile.Base
 	if meta.Base != "" {
 		c.Base = meta.Base
 	}
 	c.JiraKey = meta.JiraKey
 	if c.Branch != "" {
-		if err := checkRunBranch(c); err != nil {
-			logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+		if err := checkRunBranch(r); err != nil {
+			r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 			return Fail
 		}
 	}
-	if settings.Jira.Mode == "actions" && c.JiraKey != "" {
-		result := reconcileJira(c)
-		logEvent(map[string]any{"event": "jira", "result": result})
+	if r.Profile.Jira.Mode == "actions" && c.JiraKey != "" {
+		result := reconcileJira(r.Root, r.Profile, c)
+		r.Event(map[string]any{"event": "jira", "result": result})
 		if result.Status == "conflict" || result.Status == "blocked" {
 			return Fail
 		}
 	}
-	if settings.Management.Mode == "service" {
-		if err := manageRun(c, false, 0, "", false); err != nil {
+	if r.Profile.Management.Mode == "service" {
+		if err := manageRun(r, false, 0, "", false); err != nil {
 			return Fail
 		}
-		if err := managedDependencies(runCtx, c.Repo, c.Issue); err != nil {
-			logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+		if err := managedDependencies(r.Root, r.Profile, c.Repo, c.Issue); err != nil {
+			r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 			return Fail
 		}
-		if err := managementContext(c); err != nil {
-			logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+		if err := managementContext(r); err != nil {
+			r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 			return Fail
 		}
-	} else if err := githubDependencies(c.Repo, c.Issue); err != nil {
-		logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+	} else if err := githubDependencies(r.Root, r.Profile, c.Repo, c.Issue); err != nil {
+		r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 		return Fail
 	}
 	for _, d := range dependencies(c.Body) {
-		if st, err := sh(c.Repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state"); err != nil || strings.TrimSpace(st) != "CLOSED" {
-			logEvent(map[string]any{"event": "prepare", "err": "dependency still open", "issue": d})
+		if st, err := r.Sh(c.Repo, "gh", "issue", "view", strconv.Itoa(d), "--json", "state", "--jq", ".state"); err != nil || strings.TrimSpace(st) != "CLOSED" {
+			r.Event(map[string]any{"event": "prepare", "err": "dependency still open", "issue": d})
 			return Fail
 		}
 	}
-	if why := handledElsewhere(c); why != "" {
-		logEvent(map[string]any{"event": "prepare", "stop": why})
+	if why := handledElsewhere(r); why != "" {
+		r.Event(map[string]any{"event": "prepare", "stop": why})
 		return Blocked
 	}
 	if c.Branch == "" {
-		branch, _, err := nextIssueBranch(c.Repo, c.Issue, "")
+		branch, _, err := nextIssueBranch(r.Root, r.Profile, c.Repo, c.Issue, "")
 		if err != nil {
-			logEvent(map[string]any{"event": "prepare", "err": err.Error()})
+			r.Event(map[string]any{"event": "prepare", "err": err.Error()})
 			return Fail
 		}
 		if strings.HasPrefix(c.Base, "origin/") {
-			if out, err := sh(c.Repo, "git", "fetch", "--", "origin", strings.TrimPrefix(c.Base, "origin/")); err != nil {
-				logEvent(map[string]any{"event": "prepare", "err": "fetch base failed", "out": tail(out, 500)})
+			if out, err := r.Sh(c.Repo, "git", "fetch", "--", "origin", strings.TrimPrefix(c.Base, "origin/")); err != nil {
+				r.Event(map[string]any{"event": "prepare", "err": "fetch base failed", "out": tail(out, 500)})
 				return Fail
 			}
 		}
-		if out, err := sh(c.Repo, "git", "checkout", "-b", branch, c.Base); err != nil {
-			logEvent(map[string]any{"event": "prepare", "err": "branch", "out": tail(out, 500)})
+		if out, err := r.Sh(c.Repo, "git", "checkout", "-b", branch, c.Base); err != nil {
+			r.Event(map[string]any{"event": "prepare", "err": "branch", "out": tail(out, 500)})
 			return Fail
 		}
 		c.Branch = branch
+		if attempt, ok := issueBranchAttempt(branch); ok {
+			r.ID.Attempt = attempt
+		}
+		r.AttemptID = branch
 	}
-	logEvent(map[string]any{"event": "branch", "branch": c.Branch, "base": c.Base})
+	baseSHA, _ := r.Sh(c.Repo, "git", "rev-parse", "HEAD")
+	baseSHA = strings.TrimSpace(baseSHA)
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.Base = c.Base
+		rec.BaseSHA = baseSHA
+		rec.Branch = c.Branch
+	})
+	r.Event(map[string]any{"event": "branch", "branch": c.Branch, "base": c.Base})
 	// A base that already fails the checks would make every fix round fail on errors the issue
 	// may not touch, so stop here. Nothing is filed: Diagnose on the run proposes the bug, and filing
 	// it is the user's call (the check has failed falsely before). That bug's own run skips this test.
-	if len(settings.Checks) > 0 && !strings.Contains(c.Body, fixesBaseMarker) {
-		passed := basePassedFile(c.Repo)
+	if len(r.Profile.Checks) > 0 && !strings.Contains(c.Body, fixesBaseMarker) {
+		passed := basePassedFile(r)
 		if _, err := os.Stat(passed); passed != "" && err == nil {
-			logEvent(map[string]any{"event": "prepare", "base_check": "skipped, this tree already passed"})
-		} else if !checkList(c, baseChecks(), baseReports()) {
+			r.Event(map[string]any{"event": "prepare", "base_check": "skipped, this tree already passed"})
+		} else if !checkList(r, baseChecks(r.Profile), baseReports(r.Profile)) {
 			failed, whole := c.Feedback, c.CheckFail
 			c.Feedback, c.CheckOut, c.CheckFail = "", "", ""
 			if whole == "" { // no command ran (no checks, report missing): Feedback is all there is
@@ -567,7 +546,7 @@ func prepare(c *Ctx) Out {
 			} else {
 				ev["full_out"] = full
 			}
-			logEvent(ev)
+			r.Event(ev)
 			return Fail
 		} else if passed != "" {
 			os.MkdirAll(filepath.Dir(passed), 0o755)
@@ -575,7 +554,7 @@ func prepare(c *Ctx) Out {
 		}
 		c.CheckOut = ""
 	}
-	if settings.Legacy {
+	if r.Profile.Legacy {
 		c.Export = exportState()
 	}
 	return Ok
@@ -584,12 +563,12 @@ func prepare(c *Ctx) Out {
 // basePassedFile names the marker of a base that passed the checks: one per tree content and check list,
 // so a new run on the same base skips the check. "" when the tree cannot be read.
 // shortcut: ignores toolchain, links and SM_LINKS changes; add them to the key if a passed base ever goes stale.
-func basePassedFile(repo string) string {
-	tree, err := sh(repo, "git", "rev-parse", "HEAD^{tree}")
+func basePassedFile(r *Run) string {
+	tree, err := r.Sh(r.Ctx.Repo, "git", "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		return ""
 	}
-	key := sha256.Sum256([]byte(strings.TrimSpace(tree) + "\n" + strings.Join(baseChecks(), "\n")))
+	key := sha256.Sum256([]byte(strings.TrimSpace(tree) + "\n" + strings.Join(baseChecks(r.Profile), "\n")))
 	return filepath.Join(scratchRoot(), "base-passed", hex.EncodeToString(key[:16]))
 }
 
@@ -610,9 +589,11 @@ func exportState() string {
 
 // dispatch is the user message of an agent step, in the form of the old orchestrator's
 // dispatch text (now built by rust-mm's scripts/orch/spawn.sh) so the role prompts read it as before.
-func dispatch(c *Ctx, role, extra string) string {
+func dispatch(r *Run, state State, extra string) string {
+	c := r.Ctx
+	role := r.Step(state).Role
 	notes := ""
-	if d := settings.NotesDir; d != "" {
+	if d := r.Profile.NotesDir; d != "" {
 		for _, f := range []string{"all.md", role + ".md"} {
 			if b, err := os.ReadFile(filepath.Join(d, f)); err == nil {
 				notes += "\n\nOperator notes:\n" + string(b)
@@ -620,11 +601,12 @@ func dispatch(c *Ctx, role, extra string) string {
 		}
 	}
 	project := ""
-	if settings.Legacy {
+	if r.Profile.Legacy {
 		project = fmt.Sprintf(" Ghidra copy: %s. Export: %s.", c.Ghidra, c.Export)
 	}
+	scratch := r.visibleScratchPath(state)
 	return fmt.Sprintf("Dispatch: you are the %s.%s Issue #%d. Scratch directory: %s.%s%s\n\n%s\n\nStart now.",
-		role, project, c.Issue, c.Scratch, extra, notes, issueText(c)+c.Comments)
+		role, project, c.Issue, scratch, extra, notes, issueText(c)+c.Comments)
 }
 
 type planResult struct {
@@ -668,52 +650,55 @@ func validatePlanResult(r *planResult) error {
 	return nil
 }
 
-func plan(c *Ctx) Out {
-	var r planResult
+func plan(r *Run) Out {
+	c := r.Ctx
+	var res planResult
 	extra := ""
-	if c.Rounds > 0 {
+	if r.Rounds > 0 {
 		extra = " Re-plan: the executor stopped as blocked, and its work is in the working tree. Fix the task so it can finish " +
 			"(for example add the files it needs); return blocked if it cannot. Its report:\n" + c.Summary
 	}
-	if o := agent(c, Plan, dispatch(c, steps[Plan].Role, extra), &r); o != Ok {
+	if o := agent(r, Plan, dispatch(r, Plan, extra), &res); o != Ok {
 		return o
 	}
-	if r.IssuePlan != nil && len(r.IssuePlan.Items) == 0 { // an empty proposal means none: the planner's optional output must not fail the run
-		r.IssuePlan = nil
+	if res.IssuePlan != nil && len(res.IssuePlan.Items) == 0 { // an empty proposal means none: the planner's optional output must not fail the run
+		res.IssuePlan = nil
 	}
-	if err := validatePlanResult(&r); err != nil {
+	if err := validatePlanResult(&res); err != nil {
 		c.rejected = err.Error()
 		event := "invalid-plan"
 		if strings.HasPrefix(err.Error(), "issue_plan:") {
 			event = "invalid-issue-plan"
 		}
-		logEvent(map[string]any{"event": event, "err": err.Error()})
+		r.Event(map[string]any{"event": event, "err": err.Error()})
 		return Invalid
 	}
-	if c.Rounds > 0 { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
+	if r.Rounds > 0 { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
 		c.UnitIdx, c.BlockedUnits = 0, 0
 		c.Feedback = "your last session stopped as blocked and the task was re-planned. Its report:\n" + c.Summary
 		c.Evidence, c.Handoff, c.LastRevise = "", "", ""
 	}
-	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = r.Objective, r.Points, r.PointsDerived, r.Files, r.Verification, r.Units
-	c.Proposal = r.IssuePlan
+	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = res.Objective, res.Points, res.PointsDerived, res.Files, res.Verification, res.Units
+	c.Proposal = res.IssuePlan
+	_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
 	switch {
-	case r.Status == "blocked":
+	case res.Status == "blocked":
 		return Blocked
-	case !r.FitsOnePR:
-		c.Feedback = "Planner's breakdown:\n- " + strings.Join(r.Points, "\n- ") // the split comment's remaining work
-		for _, u := range r.Units {
+	case !res.FitsOnePR:
+		c.Feedback = "Planner's breakdown:\n- " + strings.Join(res.Points, "\n- ") // the split comment's remaining work
+		for _, u := range res.Units {
 			c.Feedback += "\n- unit " + u.ID + ": " + u.Title
 		}
 		return Split
-	case !r.NeedsInvestigation:
+	case !res.NeedsInvestigation:
 		return Direct
 	}
 	return Ok
 }
 
-func investigate(c *Ctx) Out {
-	var r struct {
+func investigate(r *Run) Out {
+	c := r.Ctx
+	var res struct {
 		Status   string
 		Evidence string
 		Handoff  string
@@ -721,7 +706,7 @@ func investigate(c *Ctx) Out {
 	u := Unit{ID: "all", Title: c.Objective, Points: c.Points}
 	if len(c.Units) > 0 {
 		if c.UnitIdx < 0 || c.UnitIdx >= len(c.Units) {
-			logEvent(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
+			r.Event(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
 			return Blocked
 		}
 		u = c.Units[c.UnitIdx]
@@ -731,17 +716,17 @@ func investigate(c *Ctx) Out {
 	if c.Handoff != "" {
 		extra += "\n\nHandoff notes from earlier units:" + c.Handoff
 	}
-	if o := agent(c, Investigate, dispatch(c, steps[Investigate].Role, extra), &r); o != Ok {
+	if o := agent(r, Investigate, dispatch(r, Investigate, extra), &res); o != Ok {
 		return o // the unit index does not move, so an invalid-output retry redoes the same unit
 	}
-	if r.Status == "blocked" {
+	if res.Status == "blocked" {
 		c.BlockedUnits++
-		c.Evidence += fmt.Sprintf("\n\n## Unit %s BLOCKED\n%s", u.ID, r.Evidence)
+		c.Evidence += fmt.Sprintf("\n\n## Unit %s BLOCKED\n%s", u.ID, res.Evidence)
 	} else {
-		c.Evidence += fmt.Sprintf("\n\n## Unit %s\n%s", u.ID, r.Evidence)
+		c.Evidence += fmt.Sprintf("\n\n## Unit %s\n%s", u.ID, res.Evidence)
 	}
-	if r.Handoff != "" {
-		c.Handoff += "\n- " + u.ID + ": " + r.Handoff
+	if res.Handoff != "" {
+		c.Handoff += "\n- " + u.ID + ": " + res.Handoff
 		os.WriteFile(filepath.Join(c.Scratch, "handoff.md"), []byte(c.Handoff), 0o644)
 	}
 	c.UnitIdx++
@@ -763,11 +748,13 @@ func taskText(c *Ctx) string {
 		". Verification: " + v + ". Points: " + strings.Join(c.Points, "; ") + "."
 }
 
-func execute(c *Ctx) Out {
-	if err := manageRun(c, true, 0, "Implementation started.", true); err != nil {
+func execute(r *Run) Out {
+	c := r.Ctx
+	if err := manageRun(r, true, 0, "Implementation started.", true); err != nil {
 		return Fail // the service, not the task, is stuck: a re-plan would not help
 	}
-	var r struct {
+	_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
+	var res struct {
 		Status  string
 		Summary string
 	}
@@ -778,39 +765,40 @@ func execute(c *Ctx) Out {
 	if c.Feedback != "" {
 		extra += "\n\nRevise: the work is already in the working tree. Make every change this lists:\n" + c.Feedback
 	}
-	if o := agent(c, Execute, dispatch(c, steps[Execute].Role, extra), &r); o != Ok {
+	if o := agent(r, Execute, dispatch(r, Execute, extra), &res); o != Ok {
 		return o
 	}
-	c.Summary, c.Partial = r.Summary, r.Status == "partial"
-	if r.Status == "blocked" {
+	c.Summary, c.Partial = res.Summary, res.Status == "partial"
+	if res.Status == "blocked" {
 		return Blocked
 	}
 	return Ok // done or partial: both go to check and review; the PR says "Close #N" either way
 }
 
-func runChecks(c *Ctx) bool {
-	return checkList(c, settings.Checks, settings.TestReports)
+func runChecks(r *Run) bool {
+	return checkList(r, r.Profile.Checks, r.Profile.TestReports)
 }
 
 // baseChecks are the checks prepare runs on the untouched base: base_checks when set, else all checks.
-func baseChecks() []string {
-	if len(settings.BaseChecks) > 0 {
-		return settings.BaseChecks
+func baseChecks(p Profile) []string {
+	if len(p.BaseChecks) > 0 {
+		return p.BaseChecks
 	}
-	return settings.Checks
+	return p.Checks
 }
 
 // A subset may not write the required test reports, so only the full list demands them.
-func baseReports() []string {
-	if len(settings.BaseChecks) > 0 {
+func baseReports(p Profile) []string {
+	if len(p.BaseChecks) > 0 {
 		return nil
 	}
-	return settings.TestReports
+	return p.TestReports
 }
 
 const checkNotRun = "check could not run: "
 
-func checkList(c *Ctx, checks, reports []string) bool {
+func checkList(r *Run, checks, reports []string) bool {
+	c := r.Ctx
 	if len(checks) == 0 {
 		c.Feedback = "no checks configured"
 		return false
@@ -822,12 +810,12 @@ func checkList(c *Ctx, checks, reports []string) bool {
 	}
 	c.CheckOut, c.CheckFail = "", ""
 	for _, cmd := range checks {
-		out, err := checkCommand(c.Repo, cmd, "SM_CHECK_RESULTS="+resultDir, "SM_SCRATCH="+c.Scratch)
+		out, err := checkCommand(r, c.Repo, cmd, "SM_CHECK_RESULTS="+resultDir, "SM_SCRATCH="+c.Scratch)
 		if err != nil {
 			c.CheckFail = "check failed: " + cmd + "\n" + out
 			c.Feedback = "check failed: " + cmd + "\n" + tail(out, 4000)
 			// No exit status means the command never ran to the end (start error, run cancelled): not a verdict on the code.
-			if _, exited := err.(*exec.ExitError); !exited || runCtx.Err() != nil {
+			if _, exited := err.(*exec.ExitError); !exited || r.Root.Err() != nil {
 				c.Feedback = checkNotRun + cmd + ": " + err.Error() + "\n" + tail(out, 4000)
 			}
 			return false
@@ -894,10 +882,11 @@ func worktreePaths(c *Ctx) (map[string]bool, error) {
 }
 
 // restorePaths reverts tracked paths to the index and removes untracked paths.
-func restorePaths(c *Ctx, paths []string) error {
+func restorePaths(r *Run, paths []string) error {
+	c := r.Ctx
 	for _, p := range paths {
-		if _, err := sh(c.Repo, "git", "ls-files", "--error-unmatch", "--", p); err == nil {
-			if out, err := sh(c.Repo, "git", "checkout", "--", p); err != nil {
+		if _, err := r.Sh(c.Repo, "git", "ls-files", "--error-unmatch", "--", p); err == nil {
+			if out, err := r.Sh(c.Repo, "git", "checkout", "--", p); err != nil {
 				return fmt.Errorf("%s: %s", p, tail(out, 200))
 			}
 			continue
@@ -909,19 +898,37 @@ func restorePaths(c *Ctx, paths []string) error {
 	return nil
 }
 
-func check(c *Ctx) Out {
+func check(r *Run) Out {
+	c := r.Ctx
+	clearPins := func() {
+		_ = r.UpdateRecord(func(rec *RunRecord) {
+			rec.CandidateTree = ""
+			rec.ReviewedTree = ""
+			rec.DiffArtifact = ""
+			rec.DiffHash = ""
+		})
+	}
 	// Fail closed: an empty file list must never disable the scope gate.
 	if len(c.Files) == 0 {
 		c.Feedback = "the plan lists no files: refusing to check an unscoped diff"
+		clearPins()
 		return Fail
+	}
+	if c.Branch != "" {
+		if err := checkRunBranch(r); err != nil {
+			c.Feedback = err.Error()
+			clearPins()
+			return Fail
+		}
 	}
 	// Formatting needs no judgment: fix it here instead of failing the format check and
 	// spending an execute round. SM_FMT overrides; with SM_CHECKS set and no SM_FMT, nothing runs.
-	fmtCmd := settings.Format
+	fmtCmd := r.Profile.Format
 	if fmtCmd != "" {
 		before, _ := worktreePaths(c)
-		if out, err := checkCommand(c.Repo, fmtCmd, "SM_SCRATCH="+c.Scratch); err != nil {
+		if out, err := checkCommand(r, c.Repo, fmtCmd, "SM_SCRATCH="+c.Scratch); err != nil {
 			c.Feedback = "formatter failed: " + fmtCmd + "\n" + tail(out, 4000)
+			clearPins()
 			return Fail
 		}
 		// The formatter can touch files outside the task's list. That is not the executor's
@@ -935,17 +942,19 @@ func check(c *Ctx) Out {
 		}
 		if len(outside) > 0 {
 			sort.Strings(outside)
-			if err := restorePaths(c, outside); err != nil {
+			if err := restorePaths(r, outside); err != nil {
 				c.Feedback = "formatter changed files outside the task's list (" + strings.Join(outside, ", ") + ") and could not revert them: " + err.Error()
+				clearPins()
 				return Fail
 			}
 			msg := "formatter changed files outside the task's list and they were reverted: " + strings.Join(outside, ", ")
-			logEvent(map[string]any{"event": "formatter-out-of-scope", "files": outside})
+			r.Event(map[string]any{"event": "formatter-out-of-scope", "files": outside})
 			c.Feedback = msg
 		}
 	}
-	if out, err := sh(c.Repo, "git", "add", "-A"); err != nil {
+	if out, err := r.Sh(c.Repo, "git", "add", "-A"); err != nil {
 		c.Feedback = "git add failed: " + out
+		clearPins()
 		return Fail
 	}
 	// The scope gate: a diff outside the planned files never reaches review. --no-renames
@@ -953,6 +962,7 @@ func check(c *Ctx) Out {
 	names, err := gitOutput(c.Repo, "diff", "--cached", "--name-status", "--no-renames", "-z")
 	if err != nil {
 		c.Feedback = "cannot read staged paths: " + tail(names, 500)
+		clearPins()
 		return Fail
 	}
 	var bad []string
@@ -977,40 +987,97 @@ func check(c *Ctx) Out {
 	}
 	if len(bad) > 0 {
 		c.Feedback = "files outside the task's list (" + strings.Join(c.Files, ", ") + "): " + strings.Join(bad, ", ") + ". Revert them."
+		clearPins()
 		return Fail
 	}
-	candidate, err := sh(c.Repo, "git", "write-tree")
+	headBefore, err := r.Sh(c.Repo, "git", "rev-parse", "HEAD")
 	if err != nil {
+		c.Feedback = "cannot read HEAD before checks: " + tail(headBefore, 500)
+		clearPins()
+		return Fail
+	}
+	headBefore = strings.TrimSpace(headBefore)
+	branchBefore, _ := r.Sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
+	branchBefore = strings.TrimSpace(branchBefore)
+	candidate, err := r.Sh(c.Repo, "git", "write-tree")
+	candidate = strings.TrimSpace(candidate)
+	if err != nil || candidate == "" {
 		c.Feedback = "cannot record staged candidate: " + tail(candidate, 500)
+		clearPins()
 		return Fail
 	}
-	if !runChecks(c) {
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.CandidateTree = candidate
+		rec.ReviewedTree = ""
+	})
+	if !runChecks(r) {
+		clearPins()
 		return Fail
 	}
-	after, err := sh(c.Repo, "git", "write-tree")
+	headAfter, err := r.Sh(c.Repo, "git", "rev-parse", "HEAD")
+	headAfter = strings.TrimSpace(headAfter)
+	branchAfter, _ := r.Sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
+	branchAfter = strings.TrimSpace(branchAfter)
+	if err != nil || headAfter != headBefore || branchAfter != branchBefore || (c.Branch != "" && branchAfter != c.Branch) {
+		c.Feedback = "checks changed HEAD or branch; review the changes before retrying"
+		clearPins()
+		return Fail
+	}
+	after, err := r.Sh(c.Repo, "git", "write-tree")
+	after = strings.TrimSpace(after)
 	if err != nil || after != candidate {
 		c.Feedback = "checks changed the staged candidate; review the changes before retrying"
+		clearPins()
 		return Fail
 	}
-	if _, err := sh(c.Repo, "git", "diff", "--quiet"); err != nil {
+	if _, err := r.Sh(c.Repo, "git", "diff", "--quiet"); err != nil {
 		c.Feedback = "checks changed the worktree; review and stage the intended changes before retrying"
+		clearPins()
 		return Fail
 	}
-	if out, err := sh(c.Repo, "git", "ls-files", "--others", "--exclude-standard", "-z"); err != nil || out != "" {
+	if out, err := r.Sh(c.Repo, "git", "ls-files", "--others", "--exclude-standard", "-z"); err != nil || out != "" {
 		c.Feedback = "checks left untracked files; review them or put check outputs outside the worktree"
+		clearPins()
 		return Fail
 	}
-	diff, _ := sh(c.Repo, "git", "diff", "--cached")
-	stat, _ := sh(c.Repo, "git", "diff", "--cached", "--stat")
-	c.Diff = reviewDiff(diff, stat)
-	if len(diff) > maxDiff {
-		logEvent(map[string]any{"event": "diff-not-inlined", "bytes": len(diff)})
+	diff, _ := r.Sh(c.Repo, "git", "diff", "--cached")
+	stat, _ := r.Sh(c.Repo, "git", "diff", "--cached", "--stat")
+	diffHash := sha256Hex([]byte(diff))
+	diffArtifact := ""
+	if len(diff) <= maxDiff {
+		c.Diff = diff
+	} else {
+		relPath, h, err := writeDiffArtifact(r.scratchDir, candidate, diff)
+		if err != nil {
+			c.Feedback = "cannot write diff artifact: " + err.Error()
+			clearPins()
+			return Fail
+		}
+		diffArtifact = relPath
+		diffHash = h
+		visibleBase := r.visibleScratchPath(Review)
+		if r.effectiveSandbox().Off || visibleBase == "" {
+			visibleBase = r.scratchDir
+		}
+		artifactPath := strings.TrimRight(visibleBase, "/\\") + "/" + relPath
+		c.Diff = fmt.Sprintf("DIFF ARTIFACT: the staged diff is %d bytes (over the %d-byte inline limit).\n"+
+			"Read the full diff at %s and verify its SHA-256 (%s) before you judge.\nChanged files:\n%s",
+			len(diff), maxDiff, artifactPath, diffHash, stat)
+		r.Event(map[string]any{"event": "diff-not-inlined", "bytes": len(diff), "diff_artifact": diffArtifact, "diff_hash": diffHash})
 	}
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.CandidateTree = candidate
+		rec.ReviewedTree = ""
+		rec.DiffArtifact = diffArtifact
+		rec.DiffHash = diffHash
+	})
+	r.Event(map[string]any{"event": "check", "candidate_tree": candidate, "diff_hash": diffHash, "diff_bytes": len(diff), "diff_artifact": diffArtifact})
 	return Pass
 }
 
-func review(c *Ctx) Out {
-	var r struct {
+func review(r *Run) Out {
+	c := r.Ctx
+	var res struct {
 		Verdict   string
 		Reasons   []string
 		Remaining []string // on PASS: work the issue asked for that this PR leaves open
@@ -1021,14 +1088,52 @@ func review(c *Ctx) Out {
 		extra += "\nRe-review: the last review asked for the changes below. Confirm each one was made:\n" + c.LastRevise
 	}
 	extra += "\nDiff (staged):\n" + c.Diff
-	if o := agent(c, Review, dispatch(c, steps[Review].Role, extra), &r); o != Ok {
+	if o := agent(r, Review, dispatch(r, Review, extra), &res); o != Ok {
+		_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
 		return o
 	}
-	return applyReviewResult(c, r.Verdict, r.Reasons, r.Remaining)
+	out := applyReviewResult(r, res.Verdict, res.Reasons, res.Remaining)
+	if out == Pass {
+		var candidate string
+		r.recordMu.RLock()
+		if r.Record != nil {
+			candidate = r.Record.CandidateTree
+		}
+		r.recordMu.RUnlock()
+		if c.Branch != "" {
+			if err := checkRunBranch(r); err != nil {
+				c.Feedback = "branch changed during review: " + err.Error()
+				_ = r.UpdateRecord(func(rec *RunRecord) { rec.CandidateTree = ""; rec.ReviewedTree = "" })
+				r.Event(map[string]any{"event": "review-tree-mismatch", "err": err.Error()})
+				return Fail
+			}
+		}
+		treeNow, err := r.Sh(c.Repo, "git", "write-tree")
+		treeNow = strings.TrimSpace(treeNow)
+		if candidate == "" || err != nil || treeNow != candidate {
+			c.Feedback = "candidate tree changed or missing during review; re-check required"
+			_ = r.UpdateRecord(func(rec *RunRecord) {
+				rec.CandidateTree = ""
+				rec.ReviewedTree = ""
+				rec.DiffArtifact = ""
+				rec.DiffHash = ""
+			})
+			r.Event(map[string]any{"event": "review-tree-mismatch", "candidate_tree": candidate, "actual_tree": treeNow})
+			return Fail
+		}
+		_ = r.UpdateRecord(func(rec *RunRecord) {
+			rec.ReviewedTree = candidate
+		})
+		r.Event(map[string]any{"event": "review-pass", "candidate_tree": candidate, "reviewed_tree": candidate})
+	} else {
+		_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
+	}
+	return out
 }
 
 // applyReviewResult applies a reviewer verdict to Ctx and returns the step's outcome.
-func applyReviewResult(c *Ctx, verdict string, reasons, remaining []string) Out {
+func applyReviewResult(r *Run, verdict string, reasons, remaining []string) Out {
+	c := r.Ctx
 	c.Verdict = strings.Join(reasons, "; ")
 	switch verdict {
 	case "PASS":
@@ -1036,7 +1141,7 @@ func applyReviewResult(c *Ctx, verdict string, reasons, remaining []string) Out 
 		// fails validation, preserving Partial so the retry must list what is still open.
 		if c.Partial && len(remaining) == 0 {
 			c.rejected = "executor reported partial work: PASS must list the remaining work in remaining"
-			logEvent(map[string]any{"event": "invalid-result", "err": c.rejected})
+			r.Event(map[string]any{"event": "invalid-result", "err": c.rejected})
 			return Invalid
 		}
 		// Otherwise the reviewer's list wins: open items after a "done" get a follow-up.
@@ -1076,17 +1181,28 @@ func stateNames() []string {
 
 // saveCtx writes the run's data after every step, so a later run can pick it up with --from
 // (and an operator can correct it by hand first).
-func saveCtx(c *Ctx) {
-	b, _ := json.MarshalIndent(c, "", "  ")
-	os.WriteFile(filepath.Join(c.Scratch, "ctx.json"), b, 0o644)
+func saveCtx(r *Run) {
+	if r == nil || r.Ctx == nil {
+		return
+	}
+	_ = saveCtxAtomic(r.scratchDir, r.Ctx)
 }
 
-// resume loads the Ctx an earlier run of this issue saved and returns the state to start from.
+// resume loads the Ctx and RunRecord an earlier run of this issue saved and returns the state to start from.
 // Paths, publish level and Ghidra copy come from this invocation, not the file.
 // shortcut: retry limits start again and the working tree is trusted as it is; add a tree check
 // if resumed runs start from the wrong files.
-func resume(c *Ctx, from string) (State, error) {
-	b, err := os.ReadFile(filepath.Join(c.Scratch, "ctx.json"))
+func resume(r *Run, from string) (State, error) {
+	c := r.Ctx
+	rec, err := LoadRunRecord(r.scratchDir)
+	if err != nil {
+		return 0, fmt.Errorf("nothing to resume: %v", err)
+	}
+	if rec.Issue != r.ID.Issue || rec.Attempt != r.ID.Attempt || (r.ID.Repo != "" && rec.Repo != r.ID.Repo) {
+		return 0, fmt.Errorf("run.json is for (%s, #%d, attempt %d), not (%s, #%d, attempt %d)",
+			rec.Repo, rec.Issue, rec.Attempt, r.ID.Repo, r.ID.Issue, r.ID.Attempt)
+	}
+	b, err := os.ReadFile(filepath.Join(r.scratchDir, "ctx.json"))
 	if err != nil {
 		return 0, fmt.Errorf("nothing to resume: %v", err)
 	}
@@ -1099,6 +1215,11 @@ func resume(c *Ctx, from string) (State, error) {
 	}
 	saved.Repo, saved.Scratch, saved.Level, saved.Ghidra = c.Repo, c.Scratch, c.Level, c.Ghidra
 	*c = saved
+	r.Record = rec
+	r.Rounds = max(rec.Rounds, saved.Rounds)
+	c.Rounds = r.Rounds
+	r.Visits = [numStates]int{}
+	r.Budget.Seed(saved.Cost, saved.CostUnknown)
 	for s := Plan; s < numStates; s++ { // prepare is a normal run
 		if s.String() == from {
 			return s, nil
@@ -1107,34 +1228,36 @@ func resume(c *Ctx, from string) (State, error) {
 	return 0, fmt.Errorf("--from must be one of: %s", strings.Join(stateNames()[Plan:], ", "))
 }
 
-// budgetExhausted reports whether the run's SM_RUN_BUDGET is spent or its usage is unknown.
-func budgetExhausted(c *Ctx) bool {
-	return c.RunBudget > 0 && (c.Cost >= c.RunBudget || c.CostUnknown > 0)
-}
-
-func run(c *Ctx, s State) Exit {
-	var visits [numStates]int
+func run(r *Run, s State) Exit {
+	c := r.Ctx
+	r.Visits = [numStates]int{}
 	for {
-		if runCtx.Err() != nil {
+		if r.Root.Err() != nil {
 			return Stopped
 		}
-		if budgetExhausted(c) {
-			logEvent(map[string]any{"event": "run-budget-reached", "before": s.String(),
-				"usage": c.Cost, "limit": c.RunBudget, "usage_unit": settings.unit(), "usage_unknown": c.CostUnknown > 0})
+		snap := r.Budget.Snapshot()
+		if snap.Exhausted() {
+			r.Event(map[string]any{"event": "run-budget-reached", "before": r.Step(s).Name,
+				"usage": snap.Spent, "limit": snap.Limit, "usage_unit": r.Profile.unit(), "usage_unknown": snap.Tainted})
 			return GaveUp
 		}
-		visits[s]++
-		c.Rounds = visits[Execute]
-		o := steps[s].Run(c)
-		saveCtx(c)
-		if !contains(steps[s].Outs, o) {
+		r.Visits[s]++
+		if s == Execute {
+			r.Rounds++
+			c.Rounds = r.Rounds
+		}
+		o := r.Step(s).Run(r)
+		saveCtx(r)
+		_ = r.SaveRecord()
+		if !contains(r.Step(s).Outs, o) {
 			panic(fmt.Sprintf("step %v returned undeclared out %v", s, o))
 		}
-		logEvent(map[string]any{"state": s.String(), "out": o.String(), "visit": visits[s],
-			"usage": c.Cost, "usage_unit": settings.unit(), "provider": settings.Provider, "usage_unknown": c.CostUnknown > 0})
-		n := next(s, o, visits)
+		snap = r.Budget.Snapshot()
+		r.Event(map[string]any{"state": r.Step(s).Name, "out": o.String(), "visit": r.Visits[s],
+			"usage": snap.Spent, "usage_unit": r.Profile.unit(), "provider": r.Profile.Provider, "usage_unknown": snap.Tainted})
+		n := next(s, o, r.Visits)
 		if o == More {
-			visits[s] = 0 // invalid-output retries count per unit
+			r.Visits[s] = 0 // invalid-output retries count per unit
 		}
 		if n.Exit != "" {
 			return n.Exit
@@ -1144,6 +1267,10 @@ func run(c *Ctx, s State) Exit {
 }
 
 func main() {
+	runMain(defaultSandboxConfig())
+}
+
+func runMain(sb SandboxConfig) {
 	args := os.Args[1:]
 	configPath := ""
 	for i := 0; i < len(args); i++ {
@@ -1192,18 +1319,18 @@ func main() {
 		}
 		settings = p
 	}
-	var stop context.CancelFunc
-	runCtx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	prof := settings
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(args) == 4 && args[0] == "diagnose" { // agent-sm diagnose DIR REPO EXIT: the page's auditor, run by serve
-		if _, err := auditRun(args[1], args[2], args[3]); err != nil {
+		if _, err := auditRun(rootCtx, args[1], args[2], args[3], prof, sb); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
 	if len(args) > 0 && args[0] == "issues" {
-		if err := issuesCLI(runCtx, args[1:]); err != nil {
+		if err := issuesCLI(rootCtx, prof, args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -1215,14 +1342,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "issue number must be positive")
 			os.Exit(2)
 		}
-		if settings.Management.Mode == "service" {
-			m, err := newManager(runCtx, os.Args[2], settings)
+		if prof.Management.Mode == "service" {
+			m, err := newManager(rootCtx, os.Args[2], prof)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 			if len(os.Args) == 4 {
-				result := reconcileJira(&Ctx{Repo: os.Args[2], Issue: n})
+				result := reconcileJira(rootCtx, prof, &Ctx{Repo: os.Args[2], Issue: n})
 				b, _ := json.Marshal(result)
 				fmt.Println(string(b))
 				if result.Status != "already aligned" {
@@ -1231,16 +1358,16 @@ func main() {
 				return
 			}
 			if err == nil && len(os.Args) == 5 {
-				err = m.register(runCtx, n, false, 0, "")
+				err = m.register(rootCtx, n, false, 0, "")
 				if err == nil {
-					err = m.reconcile(runCtx, n, true)
+					err = m.reconcile(rootCtx, n, true)
 				}
 			}
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			b, err := m.snapshot(runCtx)
+			b, err := m.snapshot(rootCtx)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
@@ -1252,7 +1379,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "--apply requires exclusive service-management mode")
 			os.Exit(1)
 		}
-		result := reconcileJira(&Ctx{Repo: os.Args[2], Issue: n})
+		result := reconcileJira(rootCtx, prof, &Ctx{Repo: os.Args[2], Issue: n})
 		b, _ := json.Marshal(result)
 		fmt.Println(string(b))
 		if result.Status != "already aligned" {
@@ -1280,7 +1407,7 @@ func main() {
 				fmt.Fprintf(os.Stderr, "agent-sm: could not auto-select the current repository: %v\n", err)
 			}
 		}
-		fmt.Fprintln(os.Stderr, serve(issue, addr, repo))
+		fmt.Fprintln(os.Stderr, serve(rootCtx, prof, sb, issue, addr, repo))
 		os.Exit(1)
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "allow" {
@@ -1309,75 +1436,113 @@ func main() {
 		fmt.Fprintln(os.Stderr, "issue number must be a positive integer")
 		os.Exit(2)
 	}
-	// A panic means a hole in our table: log it, leave the branch as it is, exit non-zero.
-	defer func() {
-		if r := recover(); r != nil {
-			logEvent(map[string]any{"event": "panic", "err": fmt.Sprint(r)})
-			os.Exit(2)
-		}
-	}()
 	level := os.Getenv("SM_PUBLISH")
 	if level != levelNone && level != levelPR && level != levelMerge {
 		fmt.Fprintln(os.Stderr, "SM_PUBLISH must be empty, pr or merge")
 		os.Exit(2)
 	}
-	c := &Ctx{Repo: os.Args[1], Issue: n, Level: level, Ghidra: "none", Scratch: filepath.Join(scratchRoot(), strconv.Itoa(n)), RunBudget: settings.RunLimit, Base: os.Getenv("SM_WORKTREE_BASE"), Branch: os.Getenv("SM_WORKTREE_BRANCH")}
-	if v := os.Getenv("SM_GHIDRA_COPY"); settings.Legacy && v != "" {
-		c.Ghidra = v
+	mainRepo := os.Getenv("SM_RUN_REPO")
+	if mainRepo == "" {
+		mainRepo = canonicalMainRepo(os.Args[1])
 	}
-	if v := os.Getenv("SM_SCRATCH"); v != "" {
-		c.Scratch = v
+	branch := os.Getenv("SM_WORKTREE_BRANCH")
+	attempt := 0
+	if v := os.Getenv("SM_RUN_ATTEMPT"); v != "" {
+		if a, perr := strconv.Atoi(v); perr == nil && a >= 0 {
+			attempt = a
+		}
+	} else if a, ok := issueBranchAttempt(branch); ok {
+		attempt = a
 	}
-	os.MkdirAll(c.Scratch, 0o755)
-	eventsPath = os.Getenv("SM_EVENTS")
-	if eventsPath == "" {
-		eventsPath = filepath.Join(c.Scratch, "events.jsonl")
-		if from == "" {
-			os.Remove(eventsPath) // a new run starts a new event log; a resumed one adds to it
+	runID := RunID{Repo: mainRepo, Issue: n, Attempt: attempt}
+	if v := os.Getenv("SM_RUN_ID"); v != "" {
+		if parsed, perr := ParseRunID(v); perr == nil {
+			runID = parsed
 		}
 	}
+	scratch := os.Getenv("SM_SCRATCH")
+	if scratch == "" {
+		scratch = runScratch(runID)
+	}
+	evPath := os.Getenv("SM_EVENTS")
+	if evPath == "" {
+		evPath = filepath.Join(scratch, "events.jsonl")
+	}
+	evWriter, err := NewEventWriter(evPath, runID, os.Stderr, from != "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	defer evWriter.Close()
+	c := &Ctx{Repo: os.Args[1], Issue: n, Level: level, Ghidra: "none", Scratch: scratch, RunBudget: prof.RunLimit, Base: os.Getenv("SM_WORKTREE_BASE"), Branch: branch}
+	if v := os.Getenv("SM_GHIDRA_COPY"); prof.Legacy && v != "" {
+		c.Ghidra = v
+	}
+	r, err := NewRun(runID, prof, rootCtx, RunOptions{
+		Ctx:        c,
+		Events:     evWriter,
+		Stats:      NewStatsWriter(statsFile(), runID),
+		Sandbox:    sb,
+		ScratchDir: scratch,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	// A panic means a hole in our table: log it, leave the branch as it is, exit non-zero.
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.Event(map[string]any{"event": "panic", "err": fmt.Sprint(rec)})
+			os.Exit(2)
+		}
+	}()
+	_ = saveRunProfile(scratch, prof)
 	start := Prepare
 	if from != "" {
-		if start, err = resume(c, from); err == nil {
+		if start, err = resume(r, from); err == nil {
 			// prepare is skipped, so its branch must already be checked out
-			branch := "sm/issue-" + strconv.Itoa(n)
-			if cur, _ := sh(c.Repo, "git", "rev-parse", "--abbrev-ref", "HEAD"); strings.TrimSpace(cur) != branch {
-				err = fmt.Errorf("%s is not on branch %s", c.Repo, branch)
+			expectedBranch := "sm/issue-" + strconv.Itoa(n)
+			if c.Branch != "" {
+				expectedBranch = c.Branch
+			}
+			if cur, _ := r.Sh(c.Repo, "git", "rev-parse", "--abbrev-ref", "HEAD"); strings.TrimSpace(cur) != expectedBranch {
+				err = fmt.Errorf("%s is not on branch %s", c.Repo, expectedBranch)
 			}
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		logEvent(map[string]any{"event": "resume", "from": from})
+		r.Event(map[string]any{"event": "resume", "from": from})
 	}
-	exit := run(c, start)
-	followUp(c, exit)
-	if settings.Management.Mode == "service" && exit != Ready {
+	exit := run(r, start)
+	followUp(r, exit)
+	if prof.Management.Mode == "service" && exit != Ready {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		m, err := newManager(ctx, c.Repo, settings)
+		m, err := newManager(ctx, c.Repo, prof)
 		if err == nil {
 			err = m.deactivate(ctx, c.Issue, string(exit))
 		}
 		if err != nil {
 			c.ManagementError = err.Error()
-			logEvent(map[string]any{"event": "management-deactivation-failed", "err": err.Error()})
+			r.Event(map[string]any{"event": "management-deactivation-failed", "err": err.Error()})
 		}
 		cancel()
 	}
-	if settings.Management.Mode == "service" && exit != Stopped {
-		manageRun(c, false, 0, fmt.Sprintf("Coding outcome: %s\n%s\n%s\n\nPoints:\n%s\n\nEvidence:\n%s", exit, c.Summary, c.Verdict, strings.Join(c.Points, "\n"), c.Evidence), true)
+	if prof.Management.Mode == "service" && exit != Stopped {
+		manageRun(r, false, 0, fmt.Sprintf("Coding outcome: %s\n%s\n%s\n\nPoints:\n%s\n\nEvidence:\n%s", exit, c.Summary, c.Verdict, strings.Join(c.Points, "\n"), c.Evidence), true)
 	}
-	stopGhidra(c)
-	cleanupWorktree(c)
+	stopGhidra(r)
+	cleanupWorktree(r)
 	management := ""
-	if settings.Management.Mode == "service" {
+	if prof.Management.Mode == "service" {
 		management = "aligned"
 		if c.ManagementError != "" {
 			management = "pending"
 		}
 	}
-	logEvent(map[string]any{"exit": string(exit), "management": management, "management_error": c.ManagementError, "provider": settings.Provider, "usage": c.Cost, "usage_unit": settings.unit(), "sessions_with_unknown_cost": c.CostUnknown})
+	snap := r.Budget.Snapshot()
+	r.Event(map[string]any{"exit": string(exit), "management": management, "management_error": c.ManagementError, "provider": prof.Provider, "usage": snap.Spent, "usage_unit": prof.unit(), "sessions_with_unknown_cost": snap.Unknown})
 	fmt.Println(exit)
 	if c.ManagementError != "" {
 		fmt.Fprintln(os.Stderr, "Synchronization incomplete: "+c.ManagementError)

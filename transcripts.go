@@ -25,16 +25,17 @@ func (w *transcriptOutput) Write(p []byte) (int, error) {
 }
 
 type agentTranscript struct {
-	dir, provider, sessionID, repo string
-	stdout, stderr                 *transcriptOutput
+	dir, provider, sessionID, repo, schema string
+	stdout, stderr                         *transcriptOutput
 }
 
-func newTranscript(c *Ctx, state State) (*agentTranscript, error) {
+func newTranscript(r *Run, state State) (*agentTranscript, error) {
+	c := r.Ctx
 	root := filepath.Join(c.Scratch, "transcripts")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp(root, settings.Provider+"-"+state.String()+"-")
+	dir, err := os.MkdirTemp(root, r.Profile.Provider+"-"+r.Step(state).Name+"-")
 	if err != nil {
 		return nil, err
 	}
@@ -46,9 +47,9 @@ func newTranscript(c *Ctx, state State) (*agentTranscript, error) {
 	if err != nil {
 		return nil, errors.Join(err, stdout.Close())
 	}
-	t := &agentTranscript{dir: dir, provider: settings.Provider, repo: c.Repo,
+	t := &agentTranscript{dir: dir, provider: r.Profile.Provider, repo: c.Repo, schema: r.Step(state).Schema,
 		stdout: &transcriptOutput{File: stdout}, stderr: &transcriptOutput{File: stderr}}
-	logEvent(map[string]any{"event": "transcript", "path": dir, "state": state.String(), "issue": c.Issue})
+	r.Event(map[string]any{"event": "transcript", "path": dir, "state": r.Step(state).Name, "issue": c.Issue})
 	return t, nil
 }
 
@@ -62,9 +63,13 @@ func transcriptJSON(path string, value any) error {
 
 func (t *agentTranscript) request(args []string, state State, cancel context.CancelFunc) error {
 	t.stdout.cancel, t.stderr.cancel = cancel, cancel
+	schema := t.schema
+	if schema == "" {
+		schema = steps[state].Schema
+	}
 	return transcriptJSON(filepath.Join(t.dir, "request.json"), map[string]any{
 		"provider": t.provider, "args": args, "cwd": t.repo,
-		"state": state.String(), "schema": steps[state].Schema, "started": time.Now().UTC(),
+		"state": state.String(), "schema": schema, "started": time.Now().UTC(),
 	})
 }
 

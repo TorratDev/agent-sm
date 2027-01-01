@@ -1,9 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Run artifacts can contain source code, prompts, logs and credentials-adjacent tool output.
@@ -126,4 +130,91 @@ func loadRunProfile(dir string) (Profile, error) {
 		return Profile{}, err
 	}
 	return p, nil
+}
+
+const readOnlyArtifactMode os.FileMode = 0o444
+
+// ScratchMount describes a per-run or per-unit scratch directory mounted into a sandbox.
+type ScratchMount struct {
+	Host           string // absolute host path, created 0700
+	Guest          string // sandbox-visible path
+	ReadOnly       bool
+	Unit           string // non-empty for per-unit investigate
+	ArtifactsHost  string // optional <runDir>/artifacts host path
+	ArtifactsGuest string // sandbox-visible artifacts path
+}
+
+// sha256Hex returns the lowercase hex SHA-256 digest of data.
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// sanitizeUnitID converts an arbitrary unit identifier into a safe single path component
+// without traversal sequences.
+func sanitizeUnitID(unitID string) string {
+	var b strings.Builder
+	changed := false
+	for _, r := range unitID {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+			changed = true
+		}
+	}
+	s := b.String()
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") || strings.HasPrefix(s, ".") {
+		changed = true
+		s = strings.ReplaceAll(s, ".", "_")
+		if s == "" {
+			s = "unit"
+		}
+	}
+	if changed {
+		s += "-" + sha256Hex([]byte(unitID))[:8]
+	}
+	return s
+}
+
+// writeDiffArtifact writes diff to <runDir>/artifacts/diff-<short>.patch with read-only mode
+// and returns the run-dir-relative path and SHA-256 hex digest.
+func writeDiffArtifact(runDir, candidateTree, diff string) (relPath, hash string, err error) {
+	if runDir == "" {
+		return "", "", fmt.Errorf("run directory is required for diff artifact")
+	}
+	hash = sha256Hex([]byte(diff))
+	short := candidateTree
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	if short == "" {
+		short = hash[:12]
+	}
+	relPath = "artifacts/diff-" + short + ".patch"
+	absPath := filepath.Join(runDir, filepath.FromSlash(relPath))
+	_ = os.Chmod(absPath, privateFileMode) // allow replacing an existing 0444 artifact on Windows
+	if err := writeFileAtomic(absPath, []byte(diff), readOnlyArtifactMode); err != nil {
+		return "", "", err
+	}
+	return relPath, hash, nil
+}
+
+// verifyDiffArtifact reads the diff artifact under runDir and checks its SHA-256 against expectedHash.
+func verifyDiffArtifact(runDir, relPath, expectedHash string) error {
+	if relPath == "" || expectedHash == "" {
+		return fmt.Errorf("missing diff artifact path or hash")
+	}
+	local := filepath.FromSlash(relPath)
+	if !filepath.IsLocal(local) {
+		return fmt.Errorf("diff artifact path %q escapes run directory", relPath)
+	}
+	b, err := os.ReadFile(filepath.Join(runDir, local))
+	if err != nil {
+		return fmt.Errorf("read diff artifact %q: %w", relPath, err)
+	}
+	if got := sha256Hex(b); got != expectedHash {
+		return fmt.Errorf("diff artifact %q hash mismatch: got %s want %s", relPath, got, expectedHash)
+	}
+	return nil
 }

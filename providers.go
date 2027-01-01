@@ -21,17 +21,17 @@ var commandPrefix = regexp.MustCompile(`^[a-zA-Z0-9_./~-]+(?: [a-zA-Z0-9_./~-]+)
 // not count as a visit, so one network blip cannot end the run.
 var providerRetryWaits = []time.Duration{30 * time.Second, 2 * time.Minute}
 
-func agent(c *Ctx, state State, prompt string, out any) Out {
-	prompt = withRejection(prompt, c.rejected) // the retry after an invalid answer is told what was wrong
+func agent(r *Run, state State, prompt string, out any) Out {
+	prompt = withRejection(prompt, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
 	for try := 0; ; try++ {
-		res, unreachable := agentSession(c, state, prompt, out)
+		res, unreachable := agentSession(r, state, prompt, out)
 		if !unreachable || try == len(providerRetryWaits) {
 			return res
 		}
-		logEvent(map[string]any{"event": "agent-retry", "state": state.String(), "wait": providerRetryWaits[try].String()})
+		r.Event(map[string]any{"event": "agent-retry", "state": r.Step(state).Name, "wait": providerRetryWaits[try].String()})
 		select {
 		case <-time.After(providerRetryWaits[try]):
-		case <-runCtx.Done():
+		case <-r.Root.Done():
 			return res
 		}
 	}
@@ -45,25 +45,25 @@ func withRejection(prompt, rejected string) string {
 	return prompt + "\n\nYour previous answer was rejected: " + rejected + ". Return the corrected JSON object."
 }
 
-func agentSession(c *Ctx, state State, prompt string, out any) (result Out, unreachable bool) {
+func agentSession(r *Run, state State, prompt string, out any) (result Out, unreachable bool) {
 	var transcript *agentTranscript
-	if settings.Transcripts {
+	if r.Profile.Transcripts {
 		var err error
 		// Transcripts are diagnostics, on by default: a capture failure is logged and never
 		// changes the step's outcome, so a paid-for result is not thrown away.
-		transcript, err = newTranscript(c, state)
+		transcript, err = newTranscript(r, state)
 		if err != nil {
-			logEvent(map[string]any{"event": "transcript-error", "err": err.Error()})
+			r.Event(map[string]any{"event": "transcript-error", "err": err.Error()})
 			transcript = nil
 		} else {
 			defer func() {
 				if err := transcript.finish(result); err != nil {
-					logEvent(map[string]any{"event": "transcript-error", "path": transcript.dir, "err": err.Error()})
+					r.Event(map[string]any{"event": "transcript-error", "path": transcript.dir, "err": err.Error()})
 				}
 			}()
 		}
 	}
-	return piAgent(c, state, prompt, out, transcript)
+	return piAgent(r, state, prompt, out, transcript)
 }
 
 func process(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
@@ -92,7 +92,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-func cleanAgentEnv() []string {
+func cleanAgentEnv(p Profile) []string {
 	var env []string
 	for _, entry := range os.Environ() {
 		k, _, _ := strings.Cut(entry, "=")
@@ -100,7 +100,7 @@ func cleanAgentEnv() []string {
 		case "SM_RESOLVED_CONFIG", "JIRA_API_TOKEN", "JIRA_USER_EMAIL", "BASH_ENV", "ENV":
 			continue
 		}
-		if settings.Management.Mode == "service" {
+		if p.Management.Mode == "service" {
 			switch k {
 			case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
 				continue
@@ -111,13 +111,13 @@ func cleanAgentEnv() []string {
 	return env
 }
 
-func checkCommand(dir, command string, env ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(runCtx, time.Duration(settings.TimeoutMinutes*float64(time.Minute)))
+func checkCommand(r *Run, dir, command string, env ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(r.Root, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
 	defer cancel()
 	cmd := process(ctx, dir, shellPath(), "-c", command)
 	// The run's own SM_* settings (SM_BUDGET, SM_PUBLISH, ...) are not the project's: a check that reads
 	// them (agent-sm's own suite does) judges the base differently under a run. Callers pass what checks get.
-	for _, e := range cleanAgentEnv() {
+	for _, e := range cleanAgentEnv(r.Profile) {
 		if !strings.HasPrefix(e, "SM_") {
 			cmd.Env = append(cmd.Env, e)
 		}
@@ -130,7 +130,7 @@ func checkCommand(dir, command string, env ...string) (string, error) {
 	if err != nil {
 		ev["err"] = err.Error()
 	}
-	logEvent(ev)
+	r.Event(ev)
 	return output.String(), err
 }
 

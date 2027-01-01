@@ -24,11 +24,11 @@ func decodeWorkPlan(b []byte) (WorkPlan, error) {
 
 func urlSegment(s string) string { return url.PathEscape(s) }
 
-func issuesCLI(ctx context.Context, args []string) error {
+func issuesCLI(ctx context.Context, p Profile, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: issues preview REPO PLAN.json | apply REPO DIGEST | cancel REPO DIGEST | status REPO")
 	}
-	m, err := newManager(ctx, args[1], settings)
+	m, err := newManager(ctx, args[1], p)
 	if err != nil {
 		return err
 	}
@@ -76,31 +76,33 @@ func issuesCLI(ctx context.Context, args []string) error {
 	return err
 }
 
-func manageRun(c *Ctx, active bool, pr int, progress string, reconcile bool) error {
-	if settings.Management.Mode != "service" {
+func manageRun(r *Run, active bool, pr int, progress string, reconcile bool) error {
+	if r.Profile.Management.Mode != "service" {
 		return nil
 	}
-	m, err := newManager(runCtx, c.Repo, settings)
+	c := r.Ctx
+	m, err := newManager(r.Root, c.Repo, r.Profile)
 	if err == nil {
-		err = m.register(runCtx, c.Issue, active, pr, progress)
+		err = m.register(r.Root, c.Issue, active, pr, progress)
 	}
 	if err == nil && reconcile {
-		err = m.reconcile(runCtx, c.Issue, true)
+		err = m.reconcile(r.Root, c.Issue, true)
 	}
 	if err != nil {
 		c.ManagementError = err.Error()
-		logEvent(map[string]any{"event": "management-pending", "issue": c.Issue, "err": err.Error()})
+		r.Event(map[string]any{"event": "management-pending", "issue": c.Issue, "err": err.Error()})
 	}
 	return err
 }
 
-func pendingFollowUp(c *Ctx, exit Exit) error {
+func pendingFollowUp(r *Run, exit Exit) error {
+	c := r.Ctx
 	plan := c.Proposal
 	if plan == nil {
-		reason := followUpReason(c, exit)
+		reason := followUpReason(r, exit)
 		plan = &WorkPlan{ID: "follow-up-" + strconv.Itoa(c.Issue), Items: []WorkItem{{
 			ID: "follow-up", Kind: "story", Title: c.Title,
-			Body: fmt.Sprintf("Source: %s\n\n%s\n\nReason: %s", c.IssueURL, followUpBody(c, reason), reason),
+			Body: fmt.Sprintf("Source: %s\n\n%s\n\nReason: %s", c.IssueURL, followUpBody(r, reason), reason),
 		}}}
 	}
 	if err := plan.validate(); err != nil {
@@ -114,16 +116,16 @@ func pendingFollowUp(c *Ctx, exit Exit) error {
 	if err := os.WriteFile(path, b, 0600); err != nil {
 		return err
 	}
-	logEvent(map[string]any{"event": "issue-proposal-pending-approval", "path": path, "note": "preview and approve; no tracker changes performed"})
+	r.Event(map[string]any{"event": "issue-proposal-pending-approval", "path": path, "note": "preview and approve; no tracker changes performed"})
 	return nil
 }
 
-func managementContext(c *Ctx) error {
-	m, err := newManager(runCtx, c.Repo, settings)
+func managementContext(r *Run) error {
+	m, err := newManager(r.Root, r.Ctx.Repo, r.Profile)
 	if err != nil {
 		return err
 	}
-	return m.issueContext(runCtx, c)
+	return m.issueContext(r.Root, r.Ctx)
 }
 
 func (m *manager) issueContext(ctx context.Context, c *Ctx) error {

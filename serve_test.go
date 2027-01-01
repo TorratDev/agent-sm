@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func loopbackRequest(method, target string, body io.Reader) *http.Request {
@@ -265,21 +267,19 @@ func TestAllowedRepoRejectsOutsideAndSymlinkEscape(t *testing.T) {
 }
 
 func TestRolePromptProbePythonRequiresLegacy(t *testing.T) {
-	useProfile(t, defaultProfile("pi"))
+	p := defaultProfile("pi")
 	t.Setenv("SM_PROBE_PYTHON", "/custom/probe/python")
-	if got := probePython(); got != defaultProbePython {
+	if got := probePython(p); got != defaultProbePython {
 		t.Fatalf("non-legacy probePython = %q", got)
 	}
-	if text := rolePrompt(Execute); strings.Contains(text, "/custom/probe/python") {
+	if text := rolePrompt(p, steps[Execute]); strings.Contains(text, "/custom/probe/python") {
 		t.Fatal("non-legacy role prompt used SM_PROBE_PYTHON")
 	}
-	old := settings
-	settings.Legacy = true
-	t.Cleanup(func() { settings = old })
-	if got := probePython(); got != "/custom/probe/python" {
+	p.Legacy = true
+	if got := probePython(p); got != "/custom/probe/python" {
 		t.Fatalf("legacy probePython = %q", got)
 	}
-	if text := rolePrompt(Execute); !strings.Contains(text, "/custom/probe/python") {
+	if text := rolePrompt(p, steps[Execute]); !strings.Contains(text, "/custom/probe/python") {
 		t.Fatal("legacy role prompt did not substitute SM_PROBE_PYTHON")
 	}
 }
@@ -295,5 +295,130 @@ func TestIndexHTMLHardening(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Errorf("index.html missing hardening %q", want)
 		}
+	}
+}
+
+func TestRunDirsMultiRepoSameIssue(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	idA := RunID{Repo: "/work/repo-a", Issue: 5, Attempt: 0}
+	idB := RunID{Repo: "/work/repo-b", Issue: 5, Attempt: 0}
+	idB1 := RunID{Repo: "/work/repo-b", Issue: 5, Attempt: 1}
+	for _, id := range []RunID{idA, idB, idB1} {
+		dir := runScratchUnder(root, id)
+		if err := os.MkdirAll(dir, privateDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveRunRecord(dir, &RunRecord{
+			SchemaVersion: RunRecordSchemaVersion,
+			RunID:         id.String(),
+			Repo:          filepath.Clean(id.Repo),
+			Issue:         id.Issue,
+			Attempt:       id.Attempt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := runDirs(root)
+	if len(dirs) != 3 {
+		t.Fatalf("runDirs collapsed multi-repo/attempt runs: got %d (%v)", len(dirs), dirs)
+	}
+	for _, id := range []RunID{idA, idB, idB1} {
+		norm := RunID{Repo: filepath.Clean(id.Repo), Issue: id.Issue, Attempt: id.Attempt}
+		if dirs[norm] == "" {
+			t.Errorf("missing RunID %+v in runDirs", norm)
+		}
+	}
+}
+
+func TestAPILookupByRunID(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	idA := RunID{Repo: filepath.Clean("/work/repo-alpha"), Issue: 5, Attempt: 0}
+	idB := RunID{Repo: filepath.Clean("/work/repo-beta"), Issue: 5, Attempt: 0}
+	for _, id := range []RunID{idA, idB} {
+		dir := runScratchUnder(root, id)
+		if err := os.MkdirAll(dir, privateDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveRunRecord(dir, &RunRecord{
+			SchemaVersion: RunRecordSchemaVersion,
+			RunID:         id.String(),
+			Repo:          id.Repo,
+			Issue:         id.Issue,
+			Attempt:       id.Attempt,
+			CandidateTree: "tree-" + filepath.Base(id.Repo),
+			ReviewedTree:  "tree-" + filepath.Base(id.Repo),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(`{"exit":"ready","t":"2026-11-20T10:00:00Z"}`+"\n"), 0o600)
+	}
+
+	// Ambiguous issue-only lookup must fail instead of picking one repo silently.
+	if _, _, err := lookupRun(root, RunQuery{Issue: 5}); !errors.Is(err, errAmbiguousRun) {
+		t.Fatalf("ambiguous issue lookup = %v, want errAmbiguousRun", err)
+	}
+
+	// Exact RunID lookup returns the exact directory and readRun populates RunID/trees.
+	gotID, gotDir, err := lookupRun(root, RunQuery{RunID: idB.String()})
+	if err != nil || gotID != idB {
+		t.Fatalf("lookupRun by RunID = (%+v, %q, %v)", gotID, gotDir, err)
+	}
+	rs, ok := readRun(gotDir, time.Now())
+	if !ok || rs.RunID != idB.String() || rs.Repo != idB.Repo || rs.CandidateTree != "tree-repo-beta" || rs.ReviewedTree != "tree-repo-beta" {
+		t.Fatalf("readRun = %+v, ok=%v", rs, ok)
+	}
+
+	// dismissRun removes only idA and leaves idB untouched.
+	if err := dismissRun(root, idA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := lookupRun(root, RunQuery{RunID: idA.String()}); err == nil {
+		t.Fatal("dismissed run idA still found")
+	}
+	if _, _, err := lookupRun(root, RunQuery{RunID: idB.String()}); err != nil {
+		t.Fatalf("dismissing idA affected idB: %v", err)
+	}
+}
+
+func TestRunnerJobUsesRunID(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	id0 := RunID{Repo: filepath.Clean("/work/proj"), Issue: 7, Attempt: 0}
+	id1 := RunID{Repo: filepath.Clean("/work/proj"), Issue: 7, Attempt: 1}
+	j0 := Job{RunID: id0, Issue: 7, Repo: id0.Repo, Branch: "sm/issue-7"}
+	j1 := Job{RunID: id1, Issue: 7, Attempt: 1, Repo: id1.Repo, Branch: "sm/issue-7-1"}
+	if j0.scratch() == j1.scratch() {
+		t.Fatalf("attempt 0 and 1 share scratch dir: %s", j0.scratch())
+	}
+	env := childEnv(&j1, filepath.Join(root, "stats.jsonl"), defaultProfile("pi"))
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"SM_RUN_REPO=" + id1.Repo,
+		"SM_RUN_ATTEMPT=1",
+		"SM_RUN_ID=" + id1.String(),
+		"SM_SCRATCH=" + j1.scratch(),
+		"SM_EVENTS=" + filepath.Join(j1.scratch(), "events.jsonl"),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("childEnv missing %q", want)
+		}
+	}
+}
+
+func TestStatsRunIDFields(t *testing.T) {
+	id := RunID{Repo: "/work/repo", Issue: 3, Attempt: 2}
+	st := Stats{RunID: id.String(), Attempt: id.Attempt, Repo: id.Repo, Issue: id.Issue, State: "execute"}
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(b, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["run_id"] != id.String() || obj["attempt"] != float64(2) {
+		t.Fatalf("Stats JSON missing run_id/attempt: %s", b)
 	}
 }

@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +19,8 @@ import (
 
 // Job is one issue to process, started from the web page.
 type Job struct {
+	RunID      RunID             `json:"run_id"`
+	Attempt    int               `json:"attempt,omitempty"`
 	Issue      int               `json:"issue"`
 	Repo       string            `json:"repo,omitempty"`
 	Publish    string            `json:"publish"` // "" (local only) or "pr"; merge is CLI-only
@@ -42,6 +42,9 @@ type Job struct {
 // the free slots, which every repository's runner shares; one issue never runs twice at once.
 type Runner struct {
 	repo, self, stats string
+	profile           Profile
+	sandbox           SandboxConfig
+	root              context.Context
 	slots             *slots // shared across runners; nil means one job at a time
 	mu                sync.Mutex
 	idle              *sync.Cond // signalled when a job finishes
@@ -102,14 +105,45 @@ func (r *Runner) Enqueue(jobs []Job) {
 	}
 }
 
-// next is the index of the first queued job whose issue is not running, or -1. Holds r.mu.
+// next is the index of the first queued job whose (repo, issue) is not running, or -1. Holds r.mu.
 func (r *Runner) next() int {
 	for i, j := range r.queue {
-		if !slices.ContainsFunc(r.running, func(x *Job) bool { return x.Issue == j.Issue }) {
+		repo := j.Repo
+		if repo == "" {
+			repo = r.repo
+		}
+		if !slices.ContainsFunc(r.running, func(x *Job) bool {
+			xr := x.Repo
+			if xr == "" {
+				xr = r.repo
+			}
+			return x.Issue == j.Issue && xr == repo
+		}) {
 			return i
 		}
 	}
 	return -1
+}
+
+func (r *Runner) effectiveProfile() Profile {
+	if r != nil && r.profile.Provider != "" {
+		return r.profile
+	}
+	return settings
+}
+
+func (r *Runner) effectiveSandbox() SandboxConfig {
+	if r != nil && (r.sandbox.Mode != "" || r.sandbox.Off || r.sandbox.Image != "") {
+		return r.sandbox
+	}
+	return defaultSandboxConfig()
+}
+
+func (r *Runner) effectiveRoot() context.Context {
+	if r != nil && r.root != nil {
+		return r.root
+	}
+	return context.Background()
 }
 
 // loop starts queued jobs as slots free up, until the queue is empty.
@@ -228,16 +262,18 @@ func (r *Runner) leftovers() []int {
 
 // worktreeAt reserves a fresh branch and worktree without touching earlier attempts.
 func (r *Runner) worktreeAt(n int, base string, links []string) (string, string, error) {
-	branch, dir, err := nextIssueBranch(r.repo, n, r.worktreeRoot())
+	p := r.effectiveProfile()
+	ctx := r.effectiveRoot()
+	branch, dir, err := nextIssueBranch(ctx, p, r.repo, n, r.worktreeRoot())
 	if err != nil {
 		return "", "", err
 	}
 	if strings.HasPrefix(base, "origin/") {
-		if out, err := sh(r.repo, "git", "fetch", "--", "origin", strings.TrimPrefix(base, "origin/")); err != nil {
+		if out, err := shWithProfile(p, ctx, r.repo, "git", "fetch", "--", "origin", strings.TrimPrefix(base, "origin/")); err != nil {
 			return "", "", fmt.Errorf("fetch base: %s", tail(out, 300))
 		}
 	}
-	if out, err := sh(r.repo, "git", "worktree", "add", "-b", branch, dir, base); err != nil {
+	if out, err := shWithProfile(p, ctx, r.repo, "git", "worktree", "add", "-b", branch, dir, base); err != nil {
 		return "", "", fmt.Errorf("git worktree add: %s", tail(out, 300))
 	}
 	if err := linkFiles(r.repo, dir, links); err != nil {
@@ -281,15 +317,23 @@ func linkNames(links []string) []string {
 }
 
 func (j *Job) scratch() string {
-	dir := runScratch(j.Repo, j.Issue)
-	if suffix := strings.TrimPrefix(j.Branch, issueBranchName(j.Issue, 0)); suffix != "" {
-		dir = filepath.Join(dir, "attempt"+suffix)
+	if j.RunID.Validate() == nil {
+		return runScratch(j.RunID)
 	}
-	return dir
+	attempt := j.Attempt
+	if a, ok := issueBranchAttempt(j.Branch); ok {
+		attempt = a
+	}
+	return runScratch(RunID{Repo: j.Repo, Issue: j.Issue, Attempt: attempt})
 }
 
-func childEnv(j *Job, stats string) []string {
-	skip := map[string]bool{"SM_SCRATCH": true, "SM_EVENTS": true, "SM_PUBLISH": true, "SM_AUDIT": true, "SM_BUDGET": true, "SM_STATS": true, "SM_RESOLVED_CONFIG": true, "SM_WORKTREE_BASE": true, "SM_WORKTREE_BRANCH": true}
+func childEnv(j *Job, stats string, baseProfile Profile) []string {
+	skip := map[string]bool{
+		"SM_SCRATCH": true, "SM_EVENTS": true, "SM_PUBLISH": true, "SM_AUDIT": true,
+		"SM_BUDGET": true, "SM_STATS": true, "SM_RESOLVED_CONFIG": true,
+		"SM_WORKTREE_BASE": true, "SM_WORKTREE_BRANCH": true,
+		"SM_RUN_ID": true, "SM_RUN_REPO": true, "SM_RUN_ATTEMPT": true,
+	}
 	var env []string
 	for _, e := range os.Environ() {
 		if k, _, _ := strings.Cut(e, "="); !skip[k] {
@@ -306,7 +350,7 @@ func childEnv(j *Job, stats string) []string {
 	for state, m := range j.Models { // appended last, so the page's choice wins over the server's environment
 		env = append(env, "SM_MODEL_"+strings.ToUpper(state)+"="+m)
 	}
-	p := settings
+	p := baseProfile
 	if j.Profile != nil {
 		p = *j.Profile
 	}
@@ -319,11 +363,27 @@ func childEnv(j *Job, stats string) []string {
 	}
 	p.Models = models
 	b, _ := json.Marshal(p)
-	scratch := j.scratch()
-	env = append(env, "SM_RESOLVED_CONFIG="+string(b), "SM_WORKTREE_BASE="+j.Base, "SM_WORKTREE_BRANCH="+j.Branch,
-		"SM_SCRATCH="+scratch, "SM_EVENTS="+filepath.Join(scratch, "events.jsonl"))
+	id := j.RunID
+	if id.Validate() != nil {
+		attempt := j.Attempt
+		if a, ok := issueBranchAttempt(j.Branch); ok {
+			attempt = a
+		}
+		id = RunID{Repo: j.Repo, Issue: j.Issue, Attempt: attempt}
+	}
+	scratch := runScratch(id)
+	env = append(env,
+		"SM_RESOLVED_CONFIG="+string(b),
+		"SM_WORKTREE_BASE="+j.Base,
+		"SM_WORKTREE_BRANCH="+j.Branch,
+		"SM_SCRATCH="+scratch,
+		"SM_EVENTS="+filepath.Join(scratch, "events.jsonl"),
+		"SM_RUN_REPO="+id.Repo,
+		"SM_RUN_ATTEMPT="+strconv.Itoa(id.Attempt),
+		"SM_RUN_ID="+id.String(),
+	)
 	if os.Getenv("CARGO_TARGET_DIR") == "" { // one build cache per repository, so a new worktree does not compile from scratch
-		env = append(env, "CARGO_TARGET_DIR="+filepath.Join(filepath.Dir(runScratch(j.Repo, 0)), "cargo-target"))
+		env = append(env, "CARGO_TARGET_DIR="+filepath.Join(filepath.Dir(runScratch(RunID{Repo: id.Repo, Issue: 1})), "cargo-target"))
 	}
 	return env
 }
@@ -332,15 +392,16 @@ func (r *Runner) runOne(j *Job) {
 	if j.Repo == "" {
 		j.Repo = r.repo
 	}
-	if err := sandboxPreflight(); err != nil { // fail the job here, not at its first agent step
+	if err := sandboxPreflight(r.effectiveSandbox()); err != nil { // fail the job here, not at its first agent step
 		r.set(func() { j.Err = err.Error() })
 		return
 	}
-	p := settings
+	p := r.effectiveProfile()
 	if j.Profile != nil {
 		p = *j.Profile
 	}
-	out, err := sh(r.repo, "gh", "issue", "view", strconv.Itoa(j.Issue), "--json", "body")
+	ctx := r.effectiveRoot()
+	out, err := shWithProfile(p, ctx, r.repo, "gh", "issue", "view", strconv.Itoa(j.Issue), "--json", "body")
 	var issue struct{ Body string }
 	if err != nil || json.Unmarshal([]byte(out), &issue) != nil {
 		r.set(func() { j.Err = "cannot read issue metadata before creating worktree" })
@@ -363,9 +424,18 @@ func (r *Runner) runOne(j *Job) {
 		r.set(func() { j.Err = err.Error() })
 		return
 	}
-	r.set(func() { j.Worktree, j.Branch = wt, branch })
+	attempt, _ := issueBranchAttempt(branch)
+	mainRepo := canonicalMainRepo(r.repo)
+	if mainRepo == "" {
+		mainRepo = r.repo
+	}
+	runID := RunID{Repo: mainRepo, Issue: j.Issue, Attempt: attempt}
+	r.set(func() {
+		j.Worktree, j.Branch = wt, branch
+		j.Attempt, j.RunID = attempt, runID
+	})
 	scratch := j.scratch()
-	if err := os.MkdirAll(scratch, 0o755); err != nil {
+	if err := os.MkdirAll(scratch, privateDirMode); err != nil {
 		r.set(func() { j.Err = err.Error() })
 		return
 	}
@@ -384,7 +454,7 @@ func (r *Runner) runOne(j *Job) {
 	}
 	defer logf.Close()
 	cmd := exec.Command(r.self, wt, strconv.Itoa(j.Issue))
-	cmd.Env = childEnv(j, r.stats)
+	cmd.Env = childEnv(j, r.stats, r.effectiveProfile())
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
 	r.mu.Lock()
@@ -470,11 +540,6 @@ func (r *Runner) Stop() {
 	}
 }
 
-func runScratch(repo string, issue int) string {
-	repoHash := sha256.Sum256([]byte(filepath.Clean(repo)))
-	return filepath.Join(scratchRoot(), "repos", hex.EncodeToString(repoHash[:8]), strconv.Itoa(issue))
-}
-
 func (r *Runner) Snapshot() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -482,7 +547,8 @@ func (r *Runner) Snapshot() map[string]any {
 	for _, j := range r.running {
 		running = append(running, *j)
 	}
-	return map[string]any{"can_run": true, "repo": r.repo, "leftover": r.leftovers(), "provider": settings.Provider,
-		"models": agentModels(), "session_limit": settings.SessionLimit, "usage_unit": settings.unit(),
+	p := r.effectiveProfile()
+	return map[string]any{"can_run": true, "repo": r.repo, "leftover": r.leftovers(), "provider": p.Provider,
+		"models": agentModelsFor(p), "session_limit": p.SessionLimit, "usage_unit": p.unit(),
 		"running": running, "concurrency": r.slots.size(), "queued": append([]Job{}, r.queue...), "history": append([]Job{}, r.history...), "batch": append([]int{}, r.batch...)}
 }

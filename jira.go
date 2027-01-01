@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -219,13 +220,16 @@ func jiraTitleKey(title, key string) bool {
 	return token.MatchString(title)
 }
 
-func reconcileJira(c *Ctx) JiraResult {
-	j := settings.Jira
+func reconcileJira(ctx context.Context, p Profile, c *Ctx) JiraResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	j := p.Jira
 	if j.Mode != "actions" && j.Mode != "service" {
 		return JiraResult{Status: "skipped-unavailable", Reason: "Jira reconciliation is not configured"}
 	}
 	result := JiraResult{Status: "blocked"}
-	out, err := sh(c.Repo, "gh", "issue", "view", strconv.Itoa(c.Issue), "--json", "url,body,assignees,state")
+	out, err := shWithProfile(p, ctx, c.Repo, "gh", "issue", "view", strconv.Itoa(c.Issue), "--json", "url,body,assignees,state")
 	var issue struct {
 		URL, Body, State string
 		Assignees        []json.RawMessage
@@ -244,7 +248,7 @@ func reconcileJira(c *Ctx) JiraResult {
 		result.Status, result.Reason = "conflict", "Jira counterpart site does not match configured site"
 		return result
 	}
-	out, err = sh(c.Repo, "gh", "pr", "list", "--state", "all", "--limit", "100", "--search",
+	out, err = shWithProfile(p, ctx, c.Repo, "gh", "pr", "list", "--state", "all", "--limit", "100", "--search",
 		fmt.Sprintf("#%d in:body", c.Issue), "--json", "title,body,state,isDraft,baseRefName,url,closingIssuesReferences")
 	var prs []linkedPR
 	if err != nil || json.Unmarshal([]byte(out), &prs) != nil {
@@ -272,7 +276,7 @@ func reconcileJira(c *Ctx) JiraResult {
 	if base == "" {
 		base = j.Site
 	}
-	req, err := http.NewRequestWithContext(runCtx, http.MethodGet,
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		strings.TrimRight(base, "/")+"/rest/api/3/issue/"+url.PathEscape(meta.JiraKey)+"?fields=status,description,project", nil)
 	if err != nil {
 		result.Reason = "invalid configured Jira API endpoint"
