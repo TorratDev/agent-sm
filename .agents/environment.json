@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; if ! command -v bwrap >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=\"sudo\"; fi; $SUDO apt-get update -qq && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq --no-install-recommends bubblewrap </dev/null; fi; goroot=\"$(readlink -f \"$(go env GOROOT)\")\"; touch \"$HOME/.bashrc\"; sed -i '/case \\$- in/,/esac/d' \"$HOME/.bashrc\" 2>/dev/null || true; sed -i '/# agent-sm-go-toolchain$/d' \"$HOME/.bashrc\" 2>/dev/null || true; printf 'export PATH=\"%s/bin:$PATH\" # agent-sm-go-toolchain\\n' \"$goroot\" >> \"$HOME/.bashrc\"; export PATH=\"${goroot}/bin:$PATH\"; go build -o /dev/null ."
+}
