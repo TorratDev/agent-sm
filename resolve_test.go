@@ -39,7 +39,7 @@ func TestResolveConflictsFinishesRebase(t *testing.T) {
 	}
 	// The fake agent merges both sides by hand, as the prompt asks.
 	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf 'main\\nwork\\n' > doc.md\n"+
-		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"kept both\\"}"}],"usage":{"cost":{"total":0.01}}}}'`+"\n", 0o755)
+		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"kept both\\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_tokens":0,"cache_read_tokens":0,"cost":{"total":0.01}}}}'`+"\n", 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GIT_AUTHOR_NAME", "t")
 	t.Setenv("GIT_AUTHOR_EMAIL", "t@t")
@@ -67,7 +67,7 @@ func TestResolveConflictsFinishesRebase(t *testing.T) {
 		t.Fatal("setup: the second rebase did not conflict")
 	}
 	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\n"+
-		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"done\\"}"}],"usage":{"cost":{"total":0.01}}}}'`+"\n", 0o755)
+		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"done\\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_tokens":0,"cache_read_tokens":0,"cost":{"total":0.01}}}}'`+"\n", 0o755)
 	if resolveConflicts(runObj) {
 		t.Fatal("conflict markers were accepted")
 	}
@@ -110,7 +110,7 @@ func TestResolveRejectsDiff3AndSeparatorMarkers(t *testing.T) {
 		repo, doc := markerConflictRepo(t)
 		bin := t.TempDir()
 		writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf '"+marker+`' > doc.md
-echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"left marker\\"}"}],"usage":{"cost":{"total":0.01}}}}'
+echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"left marker\\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_tokens":0,"cache_read_tokens":0,"cost":{"total":0.01}}}}'
 `, 0o755)
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t"}
@@ -128,7 +128,7 @@ func TestResolveEnforcesConflictedFileScope(t *testing.T) {
 	repo, _ := markerConflictRepo(t)
 	bin := t.TempDir()
 	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf 'main\\nwork\\n' > doc.md\nprintf 'outside\\n' > outside.txt\n"+
-		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"edited outside\\"}"}],"usage":{"cost":{"total":0.01}}}}'`+"\n", 0o755)
+		`echo '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"status\\":\\"resolved\\",\\"summary\\":\\"edited outside\\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_tokens":0,"cache_read_tokens":0,"cost":{"total":0.01}}}}'`+"\n", 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	c := &Ctx{Repo: repo, Scratch: t.TempDir(), Issue: 1, Title: "t"}
 	runObj := testRun(t, defaultProfile("pi"), c, filepath.Join(c.Scratch, "stats.jsonl"))

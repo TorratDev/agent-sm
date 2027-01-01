@@ -81,25 +81,25 @@ func (rp ReviewPanel) validate() error {
 
 // Profile is trusted operator configuration, never discovered in a target checkout.
 type Profile struct {
-	Provider       string              `json:"provider"`
-	Models         map[string]string   `json:"models,omitempty"`
-	Checks         []string            `json:"checks"`
-	BaseChecks     []string            `json:"base_checks,omitempty"`           // what prepare runs on the untouched base; empty means checks
-	TestReports    []string            `json:"required_test_reports,omitempty"` // TRX globs under fresh SM_CHECK_RESULTS
-	Format         string              `json:"format,omitempty"`
-	SessionLimit   float64             `json:"session_limit"`
-	RunLimit       float64             `json:"run_limit"`
-	TimeoutMinutes float64             `json:"timeout_minutes"`
-	Commands       map[string][]string `json:"commands,omitempty"`
-	NotesDir       string              `json:"notes_dir,omitempty"`
-	FieldGuideDir  string              `json:"field_guide_dir,omitempty"`
-	PromptsDir     string              `json:"prompts_dir,omitempty"` // operator-owned overlay directory, outside the target checkout
-	AddDirs        []string            `json:"add_dirs,omitempty"`
-	Links          []string            `json:"links,omitempty"` // gitignored repo files symlinked into each worktree, e.g. a ROM dump
-	Legacy         bool                `json:"legacy_rust_ghidra,omitempty"`
-	Base           string              `json:"base"`
-	Jira           JiraConfig          `json:"jira,omitempty"`
-	Linear         LinearConfig        `json:"linear,omitempty"`
+	Provider        string              `json:"provider"`
+	Models          map[string]string   `json:"models,omitempty"`
+	Checks          []string            `json:"checks"`
+	BaseChecks      []string            `json:"base_checks,omitempty"`           // what prepare runs on the untouched base; empty means checks
+	TestReports     []string            `json:"required_test_reports,omitempty"` // TRX globs under fresh SM_CHECK_RESULTS
+	Format          string              `json:"format,omitempty"`
+	SessionLimit    float64             `json:"session_limit"`
+	RunLimit        float64             `json:"run_limit"`
+	TimeoutMinutes  float64             `json:"timeout_minutes"`
+	Commands        map[string][]string `json:"commands,omitempty"`
+	NotesDir        string              `json:"notes_dir,omitempty"`
+	FieldGuideDir   string              `json:"field_guide_dir,omitempty"`
+	PromptsDir      string              `json:"prompts_dir,omitempty"` // operator-owned overlay directory, outside the target checkout
+	AddDirs         []string            `json:"add_dirs,omitempty"`
+	Links           []string            `json:"links,omitempty"` // gitignored repo files symlinked into each worktree, e.g. a ROM dump
+	Legacy          bool                `json:"legacy_rust_ghidra,omitempty"`
+	Base            string              `json:"base"`
+	Jira            JiraConfig          `json:"jira,omitempty"`
+	Linear          LinearConfig        `json:"linear,omitempty"`
 	Management      ManagementConfig    `json:"management,omitempty"`
 	Review          ReviewPanel         `json:"review,omitempty"`
 	Decision        DecisionPolicy      `json:"decision,omitempty"`

@@ -41,12 +41,14 @@ var stepEffects = map[string][]string{
 	"summarize":   {"pi agent session"},
 	"diagnose":    {"pi agent session"},
 	"resolve":     {"pi agent session", "may edit worktree"},
+	"distill":     {"pi agent session", "curated evidence bundle"},
 }
 
 var offgraphOKTarget = map[State]string{
 	Summarize: "summarized",
 	Diagnose:  "diagnosed",
 	Resolve:   "resolved",
+	Distill:   "distilled",
 }
 
 func nodeForStep(s State) Node {

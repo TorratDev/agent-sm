@@ -94,14 +94,14 @@ func TestPrepareRevisionAdoptsLocalStagedWorktreeAndPreservesCostAndAnnotations(
 		t.Fatal(err)
 	}
 	priorCtx := &Ctx{
-		Repo:     repo,
-		Issue:    42,
-		Title:    "Fix widget",
-		Body:     "Body",
-		Branch:   "sm/issue-42",
-		Base:     "HEAD",
-		Files:    []string{"allowed.txt"},
-		Cost:     1.75,
+		Repo:      repo,
+		Issue:     42,
+		Title:     "Fix widget",
+		Body:      "Body",
+		Branch:    "sm/issue-42",
+		Base:      "HEAD",
+		Files:     []string{"allowed.txt"},
+		Cost:      1.75,
 		RunBudget: 2.00,
 	}
 	if err := saveCtxAtomic(scratch, priorCtx); err != nil {
@@ -455,5 +455,213 @@ func TestServeReviseAPIAuthAndValidation(t *testing.T) {
 	mux.ServeHTTP(w3, req3)
 	if w3.Code != http.StatusOK {
 		t.Fatalf("valid revise status = %d, want 200: %s", w3.Code, w3.Body.String())
+	}
+}
+
+func TestRestoreCandidatePatchPrefersCandidateTreeOverDiffArtifact(t *testing.T) {
+	repo := newBranchCheckRepo(t, 91, "sm/issue-91")
+	writeFile(t, filepath.Join(repo, "allowed.txt"), "candidate v2\n", 0o644)
+	testGit(t, repo, "add", "-A")
+	candTree := testGit(t, repo, "write-tree")
+
+	// Reset worktree back to base commit so restoreCandidatePatch must restore it.
+	testGit(t, repo, "reset", "--hard", "HEAD")
+
+	// Write a conflicting diff artifact (would fail if git apply ran before read-tree).
+	scratch := t.TempDir()
+	diffRel, diffHash, err := writeDiffArtifact(scratch, candTree, "diff --git a/nonexistent.txt b/nonexistent.txt\n--- a/nonexistent.txt\n+++ b/nonexistent.txt\n@@ -1 +1 @@\n-nope\n+still-nope\n")
+	if err != nil {
+		t.Fatalf("writeDiffArtifact: %v", err)
+	}
+	rec := &RunRecord{
+		CandidateTree: candTree,
+		DiffArtifact:  diffRel,
+		DiffHash:      diffHash,
+	}
+	if err := restoreCandidatePatch(context.Background(), defaultProfile("pi"), repo, scratch, rec); err != nil {
+		t.Fatalf("restoreCandidatePatch should prefer CandidateTree over conflicting diff artifact: %v", err)
+	}
+	if gotTree := testGit(t, repo, "write-tree"); gotTree != candTree {
+		t.Fatalf("restored tree = %s, want %s", gotTree, candTree)
+	}
+	b, err := os.ReadFile(filepath.Join(repo, "allowed.txt"))
+	if err != nil || string(b) != "candidate v2\n" {
+		t.Fatalf("restored allowed.txt = %q, err=%v", string(b), err)
+	}
+
+	// Fallback to diff artifact when CandidateTree is absent.
+	testGit(t, repo, "reset", "--hard", "HEAD")
+	validPatch := "diff --git a/allowed.txt b/allowed.txt\n--- a/allowed.txt\n+++ b/allowed.txt\n@@ -1 +1 @@\n-base\n+patched\n"
+	patchRel, patchHash, err := writeDiffArtifact(scratch, "", validPatch)
+	if err != nil {
+		t.Fatalf("writeDiffArtifact valid: %v", err)
+	}
+	recNoTree := &RunRecord{
+		DiffArtifact: patchRel,
+		DiffHash:     patchHash,
+	}
+	if err := restoreCandidatePatch(context.Background(), defaultProfile("pi"), repo, scratch, recNoTree); err != nil {
+		t.Fatalf("restoreCandidatePatch fallback without CandidateTree: %v", err)
+	}
+	b, err = os.ReadFile(filepath.Join(repo, "allowed.txt"))
+	if err != nil || string(b) != "patched\n" {
+		t.Fatalf("fallback allowed.txt = %q, err=%v", string(b), err)
+	}
+}
+
+func TestPrepareRevisionManifestAndStatsWiring(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	t.Setenv("SM_STATS", filepath.Join(root, "stats.jsonl"))
+
+	repo := newBranchCheckRepo(t, 92, "sm/issue-92")
+	mainRepo := canonicalMainRepo(repo)
+	id := RunID{Repo: mainRepo, Issue: 92, Attempt: 0}
+	scratch := runScratchUnder(root, id)
+	if err := os.MkdirAll(scratch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := &RunRecord{
+		SchemaVersion: RunRecordSchemaVersion,
+		RunID:         id.String(),
+		Attempt:       0,
+		Repo:          mainRepo,
+		Issue:         92,
+		Branch:        "sm/issue-92",
+		Base:          "HEAD",
+	}
+	if err := SaveRunRecord(scratch, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCtxAtomic(scratch, &Ctx{Repo: repo, Issue: 92, Title: "T", Body: "B", Branch: "sm/issue-92", Base: "HEAD", Files: []string{"allowed.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := defaultProfile("pi")
+	p1.Checks = []string{"true"}
+	loc1, err := locateRun(LocateRunQuery{ScratchRoot: root, RunID: id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, _, err := prepareRevision(context.Background(), p1, loc1, RevisionSpec{Worktree: repo, Note: "first revision"})
+	if err != nil {
+		t.Fatalf("prepareRevision #1: %v", err)
+	}
+	defer r1.Events.Close()
+	if r1.Stats == nil {
+		t.Fatal("expected prepareRevision to wire StatsWriter")
+	}
+	if r1.Manifest == nil || r1.Manifest.ManifestHash == "" {
+		t.Fatalf("expected prepareRevision to freeze manifest, got %+v", r1.Manifest)
+	}
+	h1 := r1.Manifest.ManifestHash
+
+	// Overriding model on a subsequent revision refreshes the valid manifest cleanly.
+	p2 := p1
+	p2.Models = map[string]string{"plan": "override/model-v2"}
+	loc2, err := locateRun(LocateRunQuery{ScratchRoot: root, RunID: id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := prepareRevision(context.Background(), p2, loc2, RevisionSpec{Worktree: repo, Note: "second revision"})
+	if err != nil {
+		t.Fatalf("prepareRevision #2 with overridden model: %v", err)
+	}
+	defer r2.Events.Close()
+	if r2.Manifest == nil || r2.Manifest.ManifestHash == h1 {
+		t.Fatalf("expected refreshed manifest hash, got %+v (old %s)", r2.Manifest, h1)
+	}
+
+	// Tampered manifest on disk must still fail closed.
+	mPath := filepath.Join(scratch, "manifest.json")
+	raw, err := os.ReadFile(mPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tampered PromptManifest
+	if err := json.Unmarshal(raw, &tampered); err != nil {
+		t.Fatal(err)
+	}
+	tampered.Models["plan"] = "tampered-model"
+	tb, _ := json.Marshal(tampered)
+	if err := os.WriteFile(mPath, tb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc3, err := locateRun(LocateRunQuery{ScratchRoot: root, RunID: id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareRevision(context.Background(), p2, loc3, RevisionSpec{Worktree: repo, Note: "third revision"}); err == nil {
+		t.Fatal("expected prepareRevision to fail closed on tampered manifest")
+	}
+}
+
+func TestPrepareRevisionFetchesOriginBaseBranch(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	t.Setenv("SM_STATS", filepath.Join(root, "stats.jsonl"))
+
+	remote := t.TempDir()
+	testGit(t, remote, "init", "--bare", "-q")
+
+	seed := newCheckRepo(t, map[string]string{"allowed.txt": "v1\n"})
+	testGit(t, seed, "remote", "add", "origin", remote)
+	testGit(t, seed, "push", "-q", "-u", "origin", "main")
+	testGit(t, seed, "checkout", "-qb", "sm/issue-93")
+	writeFile(t, filepath.Join(seed, "allowed.txt"), "pr v1\n", 0o644)
+	testGit(t, seed, "commit", "-qam", "pr commit")
+	testGit(t, seed, "push", "-q", "-u", "origin", "sm/issue-93")
+	prHead := testGit(t, seed, "rev-parse", "HEAD")
+
+	// Clone repo before main advances.
+	local := t.TempDir()
+	testGit(t, filepath.Dir(local), "clone", "-q", remote, local)
+	testGit(t, local, "config", "user.name", "test")
+	testGit(t, local, "config", "user.email", "test@example.com")
+
+	// Advance origin/main remotely.
+	testGit(t, seed, "checkout", "-q", "main")
+	writeFile(t, filepath.Join(seed, "other.txt"), "advanced\n", 0o644)
+	testGit(t, seed, "add", "other.txt")
+	testGit(t, seed, "commit", "-qm", "advance main")
+	testGit(t, seed, "push", "-q", "origin", "main")
+	newMainSHA := testGit(t, seed, "rev-parse", "HEAD")
+
+	mainRepo := canonicalMainRepo(local)
+	id := RunID{Repo: mainRepo, Issue: 93, Attempt: 0}
+	scratch := runScratchUnder(root, id)
+	if err := os.MkdirAll(scratch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := &RunRecord{
+		SchemaVersion: RunRecordSchemaVersion,
+		RunID:         id.String(),
+		Attempt:       0,
+		Repo:          mainRepo,
+		Issue:         93,
+		Branch:        "sm/issue-93",
+		Base:          "origin/main",
+		BaseRefName:   "main",
+		PRHead:        prHead,
+	}
+	if err := SaveRunRecord(scratch, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCtxAtomic(scratch, &Ctx{Repo: local, Issue: 93, Title: "T", Body: "B", Branch: "sm/issue-93", Base: "origin/main", BaseRefName: "main", Files: []string{"allowed.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := locateRun(LocateRunQuery{ScratchRoot: root, RunID: id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := defaultProfile("pi")
+	p.Base = "origin/main"
+	r, _, err := prepareRevision(context.Background(), p, loc, RevisionSpec{Note: "fetch base test"})
+	if err != nil {
+		t.Fatalf("prepareRevision: %v", err)
+	}
+	defer r.Events.Close()
+	if got := testGit(t, local, "rev-parse", "refs/remotes/origin/main"); got != newMainSHA {
+		t.Fatalf("origin/main not fetched: got %s, want %s", got, newMainSHA)
 	}
 }

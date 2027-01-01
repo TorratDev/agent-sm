@@ -1,15 +1,17 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestPiArgsDistillHasNoBashNoWriteTools(t *testing.T) {
-	args := strings.Join(piArgs(steps[Distill], piDecisionModel, "s.md", "p.md"), " ")
+	args := strings.Join(piArgsFor(agentSpec{Edit: steps[Distill].Edit, Tools: steps[Distill].Tools, Model: piDecisionModel}, "s.md", "p.md"), " ")
 	if !strings.Contains(args, "--tools read,grep,find,ls ") {
 		t.Fatalf("distill tools mismatch: %s", args)
 	}
@@ -213,8 +215,247 @@ func TestWriteDistillProposalQuarantineAndApply(t *testing.T) {
 	if err != nil || string(gotExisting) != "new rule\n" {
 		t.Fatalf("rules/existing.md = %q, err=%v", string(gotExisting), err)
 	}
+	gotInit, err := os.ReadFile(filepath.Join(fgDir, "init.md"))
+	if err != nil {
+		t.Fatalf("read init.md: %v", err)
+	}
+	for _, want := range []string{
+		rulesIndexStartMarker,
+		"- [rules/existing.md](rules/existing.md)",
+		"- [rules/new.md](rules/new.md)",
+		rulesIndexEndMarker,
+	} {
+		if !strings.Contains(string(gotInit), want) {
+			t.Fatalf("init.md missing %q:\n%s", want, string(gotInit))
+		}
+	}
 	logOut, err := gitOutput(fgDir, "log", "-1", "--pretty=%s")
 	if err != nil || !strings.Contains(logOut, "field-guide: apply distill proposal") {
 		t.Fatalf("expected git commit in field_guide_dir, got %q (err=%v)", logOut, err)
+	}
+}
+
+func TestValidateDistillResultRejectsGenericEvidenceOnly(t *testing.T) {
+	evCtx := buildDistillEvidenceContext(nil, "", "", "")
+	if evCtx.ValidRunRefs["current"] || evCtx.ValidRunRefs["session.md"] {
+		t.Fatalf("buildDistillEvidenceContext must not seed generic run refs: %+v", evCtx.ValidRunRefs)
+	}
+	manualCtx := DistillEvidenceContext{
+		ValidRunRefs: map[string]bool{"current": true, "session.md": true, "issue-1": true},
+		ValidCommits: []string{"abcdef1234567"},
+		ValidFiles:   map[string]bool{"session.md": true, "diff.patch": true},
+	}
+	for _, generic := range [][]string{
+		{"file:session.md"},
+		{"run:current"},
+		{"run:session.md"},
+		{"run:current", "file:session.md"},
+	} {
+		res := &DistillResult{
+			Status: "proposals",
+			Proposals: []RuleProposal{{
+				ID:           "p1",
+				Target:       "rules/generic.md",
+				Action:       "add",
+				Rationale:    "r",
+				Evidence:     generic,
+				ProposedText: "text",
+			}},
+		}
+		if err := validateDistillResult(res, manualCtx); err == nil {
+			t.Fatalf("expected generic-only evidence %v to be rejected", generic)
+		}
+	}
+}
+
+func TestApplyDistillProposalRejectsSymlinkEscape(t *testing.T) {
+	_, fgDir := setupExternalFieldGuide(t, true)
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "victim.md")
+	writeFile(t, outsideFile, "ORIGINAL\n", 0o600)
+	if err := os.MkdirAll(filepath.Join(fgDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(fgDir, "rules", "escape.md")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	scratch := t.TempDir()
+	res := &DistillResult{
+		Status: "proposals",
+		Proposals: []RuleProposal{{
+			ID:           "p1",
+			Target:       "rules/escape.md",
+			Action:       "update",
+			Rationale:    "escape attempt",
+			Evidence:     []string{"commit:abcdef1"},
+			ProposedText: "PWNED",
+		}},
+	}
+	diff := renderProposalDiff(fgDir, res.Proposals[0])
+	if strings.Contains(diff, "ORIGINAL") {
+		t.Fatalf("renderProposalDiff leaked symlink target outside fgDir: %s", diff)
+	}
+	jsonPath, _, err := writeDistillProposal(scratch, res, fgDir, time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("writeDistillProposal: %v", err)
+	}
+	if err := applyDistillProposal(jsonPath, fgDir, true, nil); err == nil {
+		t.Fatal("expected applyDistillProposal to reject symlink escape target")
+	}
+	if b, _ := os.ReadFile(outsideFile); string(b) != "ORIGINAL\n" {
+		t.Fatalf("outside file was modified: %q", string(b))
+	}
+
+	// Symlinked init.md escaping fgDir must also be rejected before mutating rules/.
+	if err := os.Remove(filepath.Join(fgDir, "init.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(fgDir, "init.md")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	resInit := &DistillResult{
+		Status: "proposals",
+		Proposals: []RuleProposal{{
+			ID:           "p2",
+			Target:       "rules/innocent.md",
+			Action:       "add",
+			Rationale:    "test",
+			Evidence:     []string{"commit:abcdef1"},
+			ProposedText: "hello",
+		}},
+	}
+	jsonPath2, _, err := writeDistillProposal(scratch, resInit, fgDir, time.Date(2027, 1, 1, 12, 1, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("writeDistillProposal #2: %v", err)
+	}
+	if err := applyDistillProposal(jsonPath2, fgDir, true, nil); err == nil {
+		t.Fatal("expected applyDistillProposal to reject symlinked init.md escape")
+	}
+	if _, err := os.Stat(filepath.Join(fgDir, "rules", "innocent.md")); !os.IsNotExist(err) {
+		t.Fatal("rules/innocent.md must not be created when init.md pre-flight fails")
+	}
+}
+
+func TestSyncFieldGuideRulesIndexManagedSection(t *testing.T) {
+	_, fgDir := setupExternalFieldGuide(t, false)
+	writeFile(t, filepath.Join(fgDir, "init.md"), "# Header\n\nKeep me.\n\n"+
+		rulesIndexStartMarker+"\n- stale\n"+rulesIndexEndMarker+"\n\nFooter.\n", 0o644)
+	if err := os.MkdirAll(filepath.Join(fgDir, "rules", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(fgDir, "rules", "b.md"), "b\n", 0o644)
+	writeFile(t, filepath.Join(fgDir, "rules", "sub", "a.md"), "a\n", 0o644)
+
+	changed, err := syncFieldGuideRulesIndex(fgDir)
+	if err != nil || !changed {
+		t.Fatalf("syncFieldGuideRulesIndex #1: changed=%v err=%v", changed, err)
+	}
+	b, _ := os.ReadFile(filepath.Join(fgDir, "init.md"))
+	got := string(b)
+	for _, want := range []string{"Keep me.", "Footer.", "- [rules/b.md](rules/b.md)", "- [rules/sub/a.md](rules/sub/a.md)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("init.md missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "- stale") {
+		t.Fatalf("init.md retained stale managed entry:\n%s", got)
+	}
+	changed2, err := syncFieldGuideRulesIndex(fgDir)
+	if err != nil || changed2 {
+		t.Fatalf("syncFieldGuideRulesIndex #2 expected idempotent no-op: changed=%v err=%v", changed2, err)
+	}
+}
+
+func TestDistillRunHydratesRecordAndToleratesEvolvedInit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell fake pi script")
+	}
+	_, fgDir := setupExternalFieldGuide(t, false)
+	writeFile(t, filepath.Join(fgDir, "init.md"), "# Evolved Field Guide v2\n", 0o644)
+
+	// Record an existing dir for RunID so untouched pi.go can chdir safely while ctx.json's missing Repo is cleared.
+	origRepo := t.TempDir()
+	deletedRepo := filepath.Join(t.TempDir(), "deleted-repo")
+	scratch := t.TempDir()
+	notesDir := t.TempDir()
+	writeFile(t, filepath.Join(notesDir, "all.md"), "note body", 0o600)
+
+	savedProf := defaultProfile("pi")
+	savedProf.Checks = []string{"true"}
+	savedProf.FieldGuideDir = fgDir
+	savedProf.Transcripts = false
+	savedProf.NotesDir = notesDir
+	if err := saveRunProfile(scratch, savedProf); err != nil {
+		t.Fatalf("saveRunProfile: %v", err)
+	}
+	id := RunID{Repo: origRepo, Issue: 42, Attempt: 0}
+	rec := &RunRecord{
+		SchemaVersion: RunRecordSchemaVersion,
+		RunID:         id.String(),
+		Repo:          id.Repo,
+		Issue:         42,
+		CommitSHA:     "abcdef1234567",
+		DiffArtifact:  "artifacts/diff.patch",
+		HumanAnnotations: []HumanAnnotation{
+			{ID: "h1", CreatedAt: "2027-01-01T09:00:00Z", Source: "operator", Text: "Record annotation preserved."},
+		},
+	}
+	if err := writeJSONAtomic(filepath.Join(scratch, runRecordFile), rec, true); err != nil {
+		t.Fatalf("write run.json: %v", err)
+	}
+	if err := writeJSONAtomic(filepath.Join(scratch, "ctx.json"), &Ctx{Repo: deletedRepo, Issue: 42, Title: "Test"}, true); err != nil {
+		t.Fatalf("write ctx.json: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(scratch, "artifacts", "diff.patch"), "+important patch\n", 0o600)
+	// Stale manifest with mismatched hash must not block distillRun.
+	writeFile(t, filepath.Join(scratch, "manifest.json"), `{"version":1,"manifest_hash":"sha256:stale","field_guide_digest":"sha256:old"}`, 0o600)
+
+	cost := 0.01
+	outJSON := `{"status":"proposals","proposals":[{"id":"p1","target":"rules/test.md","action":"add","rationale":"from diff","evidence":["commit:abcdef1","file:diff.patch"],"proposed_text":"Check record."}]}`
+	stream := piOutput(t, outJSON, &cost)
+	binDir := t.TempDir()
+	capture := filepath.Join(t.TempDir(), "captured-prompt.txt")
+	captureSession := filepath.Join(t.TempDir(), "captured-session.md")
+	captureDiff := filepath.Join(t.TempDir(), "captured-diff.patch")
+	streamFile := filepath.Join(t.TempDir(), "pi-stream.jsonl")
+	writeFile(t, streamFile, stream, 0o600)
+
+	fakePi := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\n" +
+		"last=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\n" +
+		"p=\"${last#@}\"\n" +
+		"d=\"$(dirname \"$p\")\"\n" +
+		"cp \"$p\" \"" + capture + "\"\n" +
+		"cp \"$d/session.md\" \"" + captureSession + "\"\n" +
+		"cp \"$d/diff.patch\" \"" + captureDiff + "\"\n" +
+		"cat \"" + streamFile + "\"\n"
+	writeFile(t, fakePi, script, 0o755)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Caller profile intentionally leaves FieldGuideDir empty and Transcripts true; saved profile supplies both.
+	callerProf := defaultProfile("pi")
+	callerProf.Transcripts = true
+	res, jsonPath, _, err := distillRun(context.Background(), scratch, "", callerProf, SandboxConfig{Off: true})
+	if err != nil {
+		t.Fatalf("distillRun: %v", err)
+	}
+	if res.Status != "proposals" || len(res.Proposals) != 1 || jsonPath == "" {
+		t.Fatalf("unexpected distillRun result: %+v json=%q", res, jsonPath)
+	}
+	if promptBytes, err := os.ReadFile(capture); err != nil || !strings.Contains(string(promptBytes), fgDir) {
+		t.Fatalf("expected sb.Off preamble to contain host fgDir %q, got err=%v %q", fgDir, err, string(promptBytes))
+	}
+	if sessBytes, err := os.ReadFile(captureSession); err != nil || !strings.Contains(string(sessBytes), "Record annotation preserved.") || !strings.Contains(string(sessBytes), "**Repo**: unknown") {
+		t.Fatalf("expected hydrated HumanAnnotation and cleared deleted repo in session.md, got err=%v %q", err, string(sessBytes))
+	}
+	if diffBytes, err := os.ReadFile(captureDiff); err != nil || !strings.Contains(string(diffBytes), "+important patch") {
+		t.Fatalf("expected diff.patch in distill bundle, got err=%v %q", err, string(diffBytes))
+	}
+	if _, err := os.Stat(filepath.Join(scratch, "transcripts")); !os.IsNotExist(err) {
+		t.Fatalf("expected saved Transcripts=false to be inherited, but transcripts/ exists: %v", err)
 	}
 }

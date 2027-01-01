@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
+
+var runNotesMu sync.Mutex
 
 // PromptTree is the compiled prompt for one agent step.
 type PromptTree struct {
@@ -44,16 +47,17 @@ type promptSlot struct {
 var slotOrder = []promptSlot{
 	{name: "issue", cap: 20000},
 	{name: "comments", cap: 20000},
+	{name: "agents", cap: 8000},
 	{name: "evidence", cap: 20000},
+	{name: "handoff", cap: 20000},
 	{name: "feedback", cap: 20000},
 	{name: "human_notes", cap: 20000},
 	{name: "check", cap: 8000},
 	{name: "diff", cap: maxDiff},
 	{name: "summary", cap: 20000},
 	{name: "verdict", cap: 8000},
-	{name: "handoff", cap: 20000},
+	{name: "findings", cap: 20000},
 	{name: "logs", cap: 20000},
-	{name: "agents", cap: 8000},
 }
 
 var promptSlots = func() map[string]promptSlot {
@@ -166,22 +170,26 @@ func compilePrompt(in PromptInput) (PromptTree, error) {
 		system += servicePolicyNote
 	}
 
-	user := in.Preamble + in.Notes
+	var parts []string
+	if notes := strings.TrimLeft(in.Notes, "\r\n"); notes != "" {
+		parts = append(parts, notes)
+	}
 	if in.Profile.FieldGuideDir != "" {
-		user += fieldGuidePointerText()
+		if fg := strings.TrimLeft(fieldGuidePointerText(), "\r\n"); fg != "" {
+			parts = append(parts, fg)
+		}
+	}
+	if in.Preamble != "" {
+		parts = append(parts, in.Preamble)
 	}
 	for _, slot := range slotOrder {
 		val := in.Untrusted[slot.name]
 		if val == "" {
 			continue
 		}
-		block := untrustedBlock(slot.name, slot.cap, val)
-		if user == "" {
-			user = block
-		} else {
-			user += "\n\n" + block
-		}
+		parts = append(parts, untrustedBlock(slot.name, slot.cap, val))
 	}
+	user := strings.Join(parts, "\n\n")
 
 	return PromptTree{
 		State:        in.State,
@@ -198,8 +206,8 @@ func readNotesDir(dir string, st *StepTable) (map[string]string, string, error) 
 	if dir == "" {
 		return nil, "", nil
 	}
-	seen := map[string]bool{"all.md": true}
-	names := []string{"all.md"}
+	seen := map[string]bool{"all.md": true, "reviewer-reconcile.md": true}
+	names := []string{"all.md", "reviewer-reconcile.md"}
 	for s := State(0); s < numSteps; s++ {
 		var role string
 		if st != nil {
@@ -271,40 +279,27 @@ func compileRunPrompt(r *Run, in PromptInput) (PromptTree, error) {
 			in.Profile = r.Profile
 		}
 		if in.Notes == "" && r.Profile.NotesDir != "" {
-			if r.Notes == nil {
-				notes, _, err := readNotesDir(r.Profile.NotesDir, r.Steps)
+			roleName := in.Role
+			if roleName == "" {
+				roleName = in.Step.Role
+			}
+			runNotesMu.Lock()
+			notes := r.Notes
+			if notes == nil {
+				loaded, _, err := readNotesDir(r.Profile.NotesDir, r.Steps)
 				if err != nil {
+					runNotesMu.Unlock()
 					return PromptTree{}, err
 				}
-				r.Notes = notes
+				r.Notes = loaded
+				notes = loaded
 			}
-			in.Notes = notesForRole(r.Notes, in.Step.Role)
+			runNotesMu.Unlock()
+			in.Notes = notesForRole(notes, roleName)
 		}
 		if in.ManifestHash == "" {
 			in.ManifestHash = r.manifestHash()
 		}
 	}
 	return compilePrompt(in)
-}
-
-// rolePromptFor compiles the system prompt for an agentSpec (including any lens fragment).
-func rolePromptFor(p Profile, spec agentSpec) (string, error) {
-	st := steps[spec.State]
-	if spec.Role != "" {
-		st.Role = spec.Role
-	}
-	if spec.Schema != "" {
-		st.Schema = spec.Schema
-	}
-	tree, err := compilePrompt(PromptInput{
-		State:   spec.State,
-		Step:    st,
-		Profile: p,
-		Role:    spec.Role,
-		Lens:    spec.Lens,
-	})
-	if err != nil {
-		return "", err
-	}
-	return tree.System, nil
 }

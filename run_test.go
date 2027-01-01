@@ -50,13 +50,14 @@ func testRun(t *testing.T, p Profile, c *Ctx, statsPath string) *Run {
 	b := NewBudget(p.RunLimit, p.SessionLimit)
 	b.Seed(c.Cost, c.CostUnknown)
 	r, err := NewRun(id, p, context.Background(), RunOptions{
-		Ctx:        c,
-		Events:     ev,
-		Stats:      sw,
-		Budget:     b,
-		Sandbox:    SandboxConfig{Mode: "bwrap", Off: true},
-		ScratchDir: c.Scratch,
-		Rounds:     c.Rounds,
+		Ctx:             c,
+		Events:          ev,
+		Stats:           sw,
+		Budget:          b,
+		Sandbox:         SandboxConfig{Mode: "bwrap", Off: true},
+		ScratchDir:      c.Scratch,
+		ExplicitScratch: true,
+		Rounds:          c.Rounds,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -364,5 +365,105 @@ func TestRoundsPersistentVisitsInvocationScoped(t *testing.T) {
 	}
 	if r2.Rounds != maxExecute+1 {
 		t.Fatalf("final Rounds = %d, want %d", r2.Rounds, maxExecute+1)
+	}
+}
+
+func TestResumePreservesVisitsForCheckFail(t *testing.T) {
+	dir := t.TempDir()
+	c := &Ctx{Repo: dir, Scratch: dir, Issue: 8}
+	r := testRun(t, defaultProfile("pi"), c, "")
+	r.Steps = fake(t, map[State]func(*Run) Out{
+		Plan:    func(*Run) Out { return Direct },
+		Execute: func(*Run) Out { return Ok },
+		Check:   func(*Run) Out { return Fail },
+	})
+	if exit := run(r, Prepare); exit != GaveUp {
+		t.Fatalf("first run exit = %v, want gave-up", exit)
+	}
+	execCalls := 0
+	r2 := testRun(t, defaultProfile("pi"), &Ctx{Repo: dir, Scratch: dir, Issue: 8}, "")
+	r2.Steps = fake(t, map[State]func(*Run) Out{
+		Execute: func(*Run) Out { execCalls++; return Ok },
+		Check:   func(*Run) Out { return Fail },
+	})
+	s, err := resume(r2, "check")
+	if err != nil || s != Check {
+		t.Fatalf("resume = %v, %v", s, err)
+	}
+	if exit := run(r2, s); exit != GaveUp {
+		t.Fatalf("resumed run exit = %v, want gave-up", exit)
+	}
+	if execCalls != 0 {
+		t.Fatalf("resumed check failure ran execute %d times, want 0 (maxExecute enforced from restored Visits)", execCalls)
+	}
+}
+
+func TestPlanRefusesScopeChangeWhenLocked(t *testing.T) {
+	bin := t.TempDir()
+	writeFile(t, filepath.Join(bin, "pi"), "#!/bin/sh\nprintf '%s' \"$SM_TEST_STDOUT\"\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cost := 0.1
+	p := defaultProfile("pi")
+	p.SessionLimit, p.RunLimit = 1, 5
+
+	widen := `{"status":"plan","objective":"revise","points":["p1"],"points_derived":false,"files":["allowed.txt","extra.txt"],"verification":"default","needs_investigation":false,"fits_one_pr":true,"units":[]}`
+	t.Setenv("SM_TEST_STDOUT", piOutput(t, widen, &cost))
+	c := &Ctx{Repo: bin, Scratch: t.TempDir(), Issue: 1, Files: []string{"allowed.txt"}, IsRevision: true, AllowScopeChange: false}
+	r := testRun(t, p, c, filepath.Join(bin, "stats.jsonl"))
+	if got := plan(r); got != Blocked {
+		t.Fatalf("locked revision widening plan = %v, want Blocked", got)
+	}
+	if len(c.Files) != 1 || c.Files[0] != "allowed.txt" {
+		t.Fatalf("locked revision mutated Files: %+v", c.Files)
+	}
+
+	// Same files allowed when within existing scope.
+	same := `{"status":"plan","objective":"revise","points":["p1"],"points_derived":false,"files":["allowed.txt"],"verification":"default","needs_investigation":false,"fits_one_pr":true,"units":[]}`
+	t.Setenv("SM_TEST_STDOUT", piOutput(t, same, &cost))
+	c.rejected = ""
+	if got := plan(r); got != Direct {
+		t.Fatalf("locked revision in-scope plan = %v, want Direct", got)
+	}
+
+	// Widening succeeds when AllowScopeChange is true.
+	t.Setenv("SM_TEST_STDOUT", piOutput(t, widen, &cost))
+	c.AllowScopeChange = true
+	if got := plan(r); got != Direct || len(c.Files) != 2 || c.Files[1] != "extra.txt" {
+		t.Fatalf("unlocked revision widening plan = %v, Files=%+v", got, c.Files)
+	}
+}
+
+func TestSyncAttemptRelocatesDefaultScratch(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SM_SCRATCH_ROOT", root)
+	repo := t.TempDir()
+	id0 := RunID{Repo: repo, Issue: 15, Attempt: 0}
+	scratch0 := runScratch(id0)
+	ev, err := NewEventWriter(filepath.Join(scratch0, "events.jsonl"), id0, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ev.Close()
+	sw := NewStatsWriter(filepath.Join(root, "stats.jsonl"), id0)
+	c := &Ctx{Repo: repo, Issue: 15, Scratch: scratch0}
+	r, err := NewRun(id0, defaultProfile("pi"), context.Background(), RunOptions{
+		Ctx:             c,
+		Events:          ev,
+		Stats:           sw,
+		ScratchDir:      scratch0,
+		ExplicitScratch: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SyncAttempt(2)
+	wantScratch := runScratch(RunID{Repo: repo, Issue: 15, Attempt: 2})
+	if r.ID.Attempt != 2 || r.Record.Attempt != 2 || r.scratchDir != wantScratch || r.Ctx.Scratch != wantScratch {
+		t.Fatalf("SyncAttempt did not sync state: id=%+v rec=%+v scratch=%q ctx=%q want=%q", r.ID, r.Record, r.scratchDir, r.Ctx.Scratch, wantScratch)
+	}
+	r.Event(map[string]any{"event": "after-sync"})
+	b, err := os.ReadFile(filepath.Join(wantScratch, "events.jsonl"))
+	if err != nil || !strings.Contains(string(b), `"attempt":2`) {
+		t.Fatalf("relocated events.jsonl missing synced attempt: %s %v", b, err)
 	}
 }

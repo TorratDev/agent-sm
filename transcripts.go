@@ -2,31 +2,63 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
+const maxTranscriptFileBytes int64 = 8 << 20
+
 type transcriptOutput struct {
 	*os.File
-	cancel context.CancelFunc
-	err    error
+	mu        sync.Mutex
+	written   int64
+	truncated bool
+	err       error
 }
 
 func (w *transcriptOutput) Write(p []byte) (int, error) {
-	n, err := w.File.Write(p)
-	if err != nil {
-		w.err = err
-		w.cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return len(p), nil
 	}
-	return n, err
+	if w.truncated || w.written >= maxTranscriptFileBytes {
+		w.truncated = true
+		return len(p), nil
+	}
+	remaining := maxTranscriptFileBytes - w.written
+	toWrite := p
+	hitCap := false
+	if int64(len(toWrite)) > remaining {
+		toWrite = toWrite[:remaining]
+		hitCap = true
+	}
+	if len(toWrite) > 0 {
+		n, err := w.File.Write(toWrite)
+		w.written += int64(n)
+		if err != nil {
+			w.err = err
+			return len(p), nil
+		}
+	}
+	if hitCap {
+		w.truncated = true
+	}
+	return len(p), nil
 }
 
 type agentTranscript struct {
 	dir, provider, sessionID, repo, schema, manifestHash string
 	worker, lens, model, role                            string
+	durationMs                                           int
+	inputTokens, outputTokens                            int
+	cacheReadTokens, cacheCreationTokens                 int
+	costUSD                                              float64
+	usageUnknown                                         bool
+	truncated                                            bool
 	stdout, stderr                                       *transcriptOutput
 }
 
@@ -105,15 +137,10 @@ func newTranscriptFor(r *Run, spec agentSpec) (*agentTranscript, error) {
 }
 
 func transcriptJSON(path string, value any) error {
-	b, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0o600)
+	return writeJSONAtomic(path, value, true)
 }
 
-func (t *agentTranscript) request(args []string, state State, cancel context.CancelFunc) error {
-	t.stdout.cancel, t.stderr.cancel = cancel, cancel
+func (t *agentTranscript) request(args []string, state State, _ context.CancelFunc) error {
 	schema := t.schema
 	if schema == "" {
 		schema = steps[state].Schema
@@ -138,11 +165,26 @@ func (t *agentTranscript) request(args []string, state State, cancel context.Can
 }
 
 func (t *agentTranscript) finish(result Out) error {
-	err := errors.Join(t.stdout.err, t.stderr.err, t.stdout.Close(), t.stderr.Close())
-	var messagesErr error
-	outcome := map[string]any{"outcome": result.String(), "finished": time.Now().UTC()}
-	if messagesErr != nil {
-		outcome["messages_error"] = messagesErr.Error()
+	t.stdout.mu.Lock()
+	outErr, outTrunc := t.stdout.err, t.stdout.truncated
+	t.stdout.mu.Unlock()
+	t.stderr.mu.Lock()
+	errErr, errTrunc := t.stderr.err, t.stderr.truncated
+	t.stderr.mu.Unlock()
+	err := errors.Join(outErr, errErr, t.stdout.Close(), t.stderr.Close())
+	outcome := map[string]any{
+		"outcome":               result.String(),
+		"finished":              time.Now().UTC(),
+		"session_id":            t.sessionID,
+		"model":                 t.model,
+		"duration_ms":           t.durationMs,
+		"input_tokens":          t.inputTokens,
+		"output_tokens":         t.outputTokens,
+		"cache_read_tokens":     t.cacheReadTokens,
+		"cache_creation_tokens": t.cacheCreationTokens,
+		"cost_usd":              t.costUSD,
+		"usage_unknown":         t.usageUnknown,
+		"truncated":             t.truncated || outTrunc || errTrunc,
 	}
 	if err != nil {
 		outcome["capture_error"] = err.Error()

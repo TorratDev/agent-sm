@@ -21,8 +21,6 @@ func TestAgentKillsProcessGroup(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("SM_STATS", filepath.Join(dir, "stats.jsonl"))
 	ctx, cancel := context.WithCancel(context.Background())
-	runCtx = ctx
-	t.Cleanup(func() { runCtx = context.Background() })
 	go func() {
 		for {
 			if _, err := os.Stat(pidFile); err == nil {
@@ -33,8 +31,10 @@ func TestAgentKillsProcessGroup(t *testing.T) {
 		}
 	}()
 	c := &Ctx{Repo: dir, Scratch: dir}
+	runObj := testRun(t, defaultProfile("pi"), c, filepath.Join(dir, "stats.jsonl"))
+	runObj.Root = ctx
 	var r struct{}
-	if o := agent(c, Review, "x", &r); o == Ok {
+	if o := agent(runObj, Review, "x", &r); o == Ok {
 		t.Fatalf("a killed session returned %v", o)
 	}
 	b, _ := os.ReadFile(pidFile)
@@ -75,6 +75,7 @@ func TestPiAuth(t *testing.T) {
 		{`{"status":"invalid","provider":"anthropic","authType":"oauth"}`, 0, "are invalid; run `pi auth login anthropic`"},
 		{`not json`, 0, "unknown (not json)"},
 	} {
+		resetPiAuthCache()
 		fake(tc.check, tc.bearer)
 		err := piAuth(context.Background(), "m", 60)
 		if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {

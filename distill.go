@@ -171,16 +171,42 @@ func validateDistillStructure(res *DistillResult) error {
 	return nil
 }
 
+func isConcreteEvidenceRef(ref string) bool {
+	kind, val, ok := strings.Cut(strings.TrimSpace(ref), ":")
+	if !ok {
+		return false
+	}
+	val = strings.TrimSpace(val)
+	switch kind {
+	case "commit":
+		return len(val) >= 7
+	case "run":
+		return val != "" && val != "current" && val != "session.md"
+	case "file":
+		clean := path.Clean(strings.ReplaceAll(val, "\\", "/"))
+		return clean != "" && clean != "." && clean != "session.md"
+	default:
+		return false
+	}
+}
+
 // validateDistillResult validates structure plus evidence verification against the curated bundle.
 func validateDistillResult(res *DistillResult, ctx DistillEvidenceContext) error {
 	if err := validateDistillStructure(res); err != nil {
 		return err
 	}
 	for _, p := range res.Proposals {
+		hasConcrete := false
 		for _, ref := range p.Evidence {
 			if err := verifyEvidenceRef(ref, ctx); err != nil {
 				return fmt.Errorf("proposal %q: %w", p.ID, err)
 			}
+			if isConcreteEvidenceRef(ref) {
+				hasConcrete = true
+			}
+		}
+		if !hasConcrete {
+			return fmt.Errorf("proposal %q must cite at least one concrete evidence reference (not only session.md or generic run refs)", p.ID)
 		}
 	}
 	return nil
@@ -188,7 +214,7 @@ func validateDistillResult(res *DistillResult, ctx DistillEvidenceContext) error
 
 func buildDistillEvidenceContext(r *Run, scratchDir, bundleDir, fgDir string) DistillEvidenceContext {
 	ctx := DistillEvidenceContext{
-		ValidRunRefs: map[string]bool{"current": true, "session.md": true},
+		ValidRunRefs: map[string]bool{},
 		ValidFiles:   map[string]bool{},
 	}
 	seenCommits := map[string]bool{}
@@ -335,8 +361,12 @@ func renderDistillProposalMarkdown(res *DistillResult, fgDir string) string {
 func renderProposalDiff(fgDir string, p RuleProposal) string {
 	var oldText string
 	if fgDir != "" {
-		if b, err := os.ReadFile(filepath.Join(fgDir, filepath.FromSlash(p.Target))); err == nil {
-			oldText = string(b)
+		if realFG, err := canonicalExistingDir(fgDir); err == nil {
+			if targetPath, rerr := resolveConfinedPath(realFG, filepath.FromSlash(p.Target)); rerr == nil {
+				if b, err := os.ReadFile(targetPath); err == nil {
+					oldText = string(b)
+				}
+			}
 		}
 	}
 	var b strings.Builder
@@ -384,15 +414,113 @@ func writeDistillProposal(scratchDir string, res *DistillResult, fgDir string, n
 	return jsonPath, mdPath, nil
 }
 
+const (
+	rulesIndexStartMarker = "<!-- agent-sm:rules-index:start -->"
+	rulesIndexEndMarker   = "<!-- agent-sm:rules-index:end -->"
+	maxRulesIndexEntries  = 200
+)
+
+func syncFieldGuideRulesIndex(realFG string) (bool, error) {
+	initPath, err := resolveConfinedPath(realFG, "init.md")
+	if err != nil {
+		return false, fmt.Errorf("sync init.md: %w", err)
+	}
+	var rules []string
+	rulesDir, err := resolveConfinedPath(realFG, "rules")
+	if err != nil {
+		return false, fmt.Errorf("sync init.md rules dir: %w", err)
+	}
+	if st, serr := os.Stat(rulesDir); serr == nil && st.IsDir() {
+		err = filepath.WalkDir(rulesDir, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(realFG, p)
+			if rerr != nil {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				if _, cerr := resolveConfinedPath(realFG, rel); cerr != nil {
+					return nil
+				}
+			}
+			slashRel := filepath.ToSlash(rel)
+			if path.Ext(slashRel) != ".md" {
+				return nil
+			}
+			rules = append(rules, slashRel)
+			return nil
+		})
+		if err != nil {
+			return false, fmt.Errorf("walk rules dir: %w", err)
+		}
+	} else if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return false, fmt.Errorf("stat rules dir: %w", serr)
+	}
+	sort.Strings(rules)
+
+	var block strings.Builder
+	block.WriteString(rulesIndexStartMarker + "\n")
+	block.WriteString("## Rules Index\n")
+	if len(rules) == 0 {
+		block.WriteString("_None._\n")
+	} else {
+		shown := rules
+		omitted := 0
+		if len(shown) > maxRulesIndexEntries {
+			omitted = len(shown) - maxRulesIndexEntries
+			shown = shown[:maxRulesIndexEntries]
+		}
+		for _, rel := range shown {
+			block.WriteString(fmt.Sprintf("- [%s](%s)\n", rel, rel))
+		}
+		if omitted > 0 {
+			block.WriteString(fmt.Sprintf("- ... (%d more rules omitted)\n", omitted))
+		}
+	}
+	block.WriteString(rulesIndexEndMarker)
+	managed := block.String()
+
+	existingBytes, readErr := os.ReadFile(initPath)
+	var updated string
+	if errors.Is(readErr, os.ErrNotExist) {
+		updated = "# Field Guide\n\n" + managed + "\n"
+	} else if readErr != nil {
+		return false, fmt.Errorf("read init.md: %w", readErr)
+	} else {
+		existing := string(existingBytes)
+		startIdx := strings.Index(existing, rulesIndexStartMarker)
+		endIdx := strings.Index(existing, rulesIndexEndMarker)
+		if startIdx >= 0 && endIdx > startIdx {
+			updated = existing[:startIdx] + managed + existing[endIdx+len(rulesIndexEndMarker):]
+		} else {
+			trimmed := strings.TrimRight(existing, "\n")
+			if trimmed == "" {
+				updated = managed + "\n"
+			} else {
+				updated = trimmed + "\n\n" + managed + "\n"
+			}
+		}
+		if updated == existing {
+			return false, nil
+		}
+	}
+	if err := writeFileAtomic(initPath, []byte(updated), 0o644); err != nil {
+		return false, fmt.Errorf("write init.md: %w", err)
+	}
+	return true, nil
+}
+
 // distillRun executes the proposal-only Distill step against a run's curated evidence bundle.
 func distillRun(ctx context.Context, scratchDir, repo string, profile Profile, sb SandboxConfig) (*DistillResult, string, string, error) {
 	if strings.TrimSpace(scratchDir) == "" {
 		return nil, "", "", fmt.Errorf("scratch directory is required")
 	}
-	if profile.FieldGuideDir == "" {
-		if saved, err := loadRunProfile(scratchDir); err == nil && saved.FieldGuideDir != "" {
+	if saved, err := loadRunProfile(scratchDir); err == nil {
+		if profile.FieldGuideDir == "" && saved.FieldGuideDir != "" {
 			profile.FieldGuideDir = saved.FieldGuideDir
 		}
+		profile.Transcripts = saved.Transcripts
 	}
 	if profile.FieldGuideDir == "" {
 		return nil, "", "", fmt.Errorf("field_guide_dir must be configured to run distill")
@@ -404,6 +532,11 @@ func distillRun(ctx context.Context, scratchDir, repo string, profile Profile, s
 	if repo != "" {
 		c.Repo = repo
 	}
+	if c.Repo != "" {
+		if st, err := os.Stat(c.Repo); err != nil || !st.IsDir() {
+			c.Repo = ""
+		}
+	}
 	c.Scratch = scratchDir
 	c.RunBudget, c.Cost, c.CostUnknown = 0, 0, 0
 
@@ -411,19 +544,25 @@ func distillRun(ctx context.Context, scratchDir, repo string, profile Profile, s
 	if err != nil {
 		return nil, "", "", err
 	}
+	if _, err := fieldGuideInitDigest(fgDir); err != nil {
+		return nil, "", "", err
+	}
 
 	issue := max(c.Issue, 1)
 	id := RunID{Repo: canonicalMainRepo(c.Repo), Issue: issue, Attempt: 0}
-	if rec, err := LoadRunRecord(scratchDir); err == nil {
+	var rec *RunRecord
+	if loaded, recErr := LoadRunRecord(scratchDir); recErr == nil {
+		rec = loaded
 		if parsed, perr := ParseRunID(rec.RunID); perr == nil {
 			id = parsed
 		}
 	}
 	if id.Repo == "" {
-		id.Repo = filepath.Clean(scratchDir)
+		id.Repo = "distill-isolated"
 	}
 	r, err := NewRun(id, profile, ctx, RunOptions{
 		Ctx:        c,
+		Record:     rec,
 		Budget:     NewBudget(0, profile.SessionLimit),
 		Sandbox:    sb,
 		ScratchDir: scratchDir,
@@ -431,8 +570,12 @@ func distillRun(ctx context.Context, scratchDir, repo string, profile Profile, s
 	if err != nil {
 		return nil, "", "", err
 	}
-	if _, err := ensurePromptManifest(r); err != nil {
-		return nil, "", "", err
+	if profile.NotesDir != "" {
+		notes, _, err := readNotesDir(profile.NotesDir, r.Steps)
+		if err != nil {
+			return nil, "", "", err
+		}
+		r.Notes = notes
 	}
 
 	bundleDir, err := os.MkdirTemp("", "agent-sm-distill-*")
@@ -454,7 +597,7 @@ func distillRun(ctx context.Context, scratchDir, repo string, profile Profile, s
 	in := PromptInput{
 		State: Distill,
 		Preamble: fmt.Sprintf("Distill run for issue #%d.\nCurated evidence bundle (read-only): %s (session.md, annotations if present, diff.patch if present).\nField guide (read-only): %s",
-			c.Issue, bundleView, fieldGuideMount),
+			c.Issue, bundleView, fieldGuideVisiblePath(fgDir, sb)),
 	}
 	var res DistillResult
 	if o := agentPrompt(r, Distill, in, &res); o != Ok {
@@ -499,9 +642,17 @@ func applyDistillProposal(proposalPath, fgDir string, approve bool, confirm func
 		}
 	}
 
-	// Pre-flight check all target preconditions before mutating any file.
-	for _, p := range res.Proposals {
-		dst := filepath.Join(realFG, filepath.FromSlash(p.Target))
+	// Pre-flight check confinement and target preconditions before mutating any file.
+	if _, err := resolveConfinedPath(realFG, "init.md"); err != nil {
+		return fmt.Errorf("cannot update init.md: %w", err)
+	}
+	resolvedTargets := make([]string, len(res.Proposals))
+	for i, p := range res.Proposals {
+		dst, err := resolveConfinedPath(realFG, filepath.FromSlash(p.Target))
+		if err != nil {
+			return fmt.Errorf("cannot %s %s: %w", p.Action, p.Target, err)
+		}
+		resolvedTargets[i] = dst
 		_, statErr := os.Stat(dst)
 		switch p.Action {
 		case "add":
@@ -519,8 +670,8 @@ func applyDistillProposal(proposalPath, fgDir string, approve bool, confirm func
 	}
 
 	var changed []string
-	for _, p := range res.Proposals {
-		dst := filepath.Join(realFG, filepath.FromSlash(p.Target))
+	for i, p := range res.Proposals {
+		dst := resolvedTargets[i]
 		switch p.Action {
 		case "add", "update":
 			text := p.ProposedText
@@ -536,6 +687,12 @@ func applyDistillProposal(proposalPath, fgDir string, approve bool, confirm func
 			}
 		}
 		changed = append(changed, filepath.FromSlash(p.Target))
+	}
+
+	if initUpdated, err := syncFieldGuideRulesIndex(realFG); err != nil {
+		return err
+	} else if initUpdated {
+		changed = append(changed, "init.md")
 	}
 
 	if out, err := gitOutput(realFG, "rev-parse", "--is-inside-work-tree"); err == nil && strings.TrimSpace(out) == "true" {

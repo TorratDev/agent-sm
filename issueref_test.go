@@ -8,15 +8,15 @@ import (
 
 func TestParseIssueRefAndCompatibility(t *testing.T) {
 	cases := []struct {
-		raw        string
-		wantProv   string
-		wantID     string
-		wantDisp   string
-		wantKey    string
-		wantJKey   string
-		wantSeg    string
-		wantGHNum  int
-		wantIsGH   bool
+		raw       string
+		wantProv  string
+		wantID    string
+		wantDisp  string
+		wantKey   string
+		wantJKey  string
+		wantSeg   string
+		wantGHNum int
+		wantIsGH  bool
 	}{
 		{"42", "github", "42", "#42", "github:42", "42", "42", 42, true},
 		{"#42", "github", "42", "#42", "github:42", "42", "42", 42, true},

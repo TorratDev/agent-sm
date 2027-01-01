@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -125,6 +124,38 @@ func nextIssueRefBranch(ctx context.Context, p Profile, repo string, ref IssueRe
 	}
 	baseBranch := issueRefBranchName(ref, 0)
 	wtPrefix := ref.ScratchSegment() + "-sm"
+	localRefs := map[string]bool{}
+	out, err := shWithProfile(p, ctx, repo, "git", "for-each-ref", "--format=%(refname)", "refs/heads/"+baseBranch, "refs/heads/"+baseBranch+"/*", "refs/heads/"+baseBranch+"-*")
+	if err != nil {
+		return "", "", fmt.Errorf("check local branches for %s: %w: %s", baseBranch, err, tail(out, 300))
+	}
+	for _, rname := range strings.Fields(out) {
+		localRefs[rname] = true
+	}
+	remoteRefs := map[string]bool{}
+	out, err = shWithProfile(p, ctx, repo, "git", "ls-remote", "--heads", "origin", "refs/heads/"+baseBranch, "refs/heads/"+baseBranch+"/*", "refs/heads/"+baseBranch+"-*")
+	if err != nil {
+		return "", "", fmt.Errorf("check remote branches for %s: %w: %s", baseBranch, err, tail(out, 300))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			remoteRefs[fields[1]] = true
+		}
+	}
+	refTaken := func(refs map[string]bool, branch string) bool {
+		target := "refs/heads/" + branch
+		if refs[target] {
+			return true
+		}
+		prefix := target + "/"
+		for rname := range refs {
+			if strings.HasPrefix(rname, prefix) {
+				return true
+			}
+		}
+		return false
+	}
 	for attempt := 0; ; attempt++ {
 		branch := issueRefBranchName(ref, attempt)
 		dir := ""
@@ -140,26 +171,8 @@ func nextIssueRefBranch(ctx context.Context, p Profile, repo string, ref IssueRe
 				return "", "", fmt.Errorf("check worktree %s: %w", dir, err)
 			}
 		}
-		out, err := shWithProfile(p, ctx, repo, "git", "for-each-ref", "--format=%(refname)", "refs/heads/"+branch)
-		if err != nil {
-			return "", "", fmt.Errorf("check local branch %s: %w: %s", branch, err, tail(out, 300))
-		}
-		localTaken := false
-		for _, ref := range strings.Fields(out) {
-			if ref == "refs/heads/"+branch || strings.HasPrefix(ref, "refs/heads/"+branch+"/") {
-				localTaken = true
-				break
-			}
-		}
-		if localTaken {
+		if refTaken(localRefs, branch) || refTaken(remoteRefs, branch) {
 			continue
-		}
-		out, err = shWithProfile(p, ctx, repo, "git", "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/"+branch, "refs/heads/"+branch+"/*")
-		if err == nil {
-			continue
-		}
-		if status, ok := err.(*exec.ExitError); !ok || status.ExitCode() != 2 {
-			return "", "", fmt.Errorf("check remote branch %s: %w: %s", branch, err, tail(out, 300))
 		}
 		out, err = shWithProfile(p, ctx, repo, "gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
 		if err != nil {

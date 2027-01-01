@@ -77,8 +77,8 @@ func TestCompilePromptTruncationCapsAndOrder(t *testing.T) {
 		Profile:  p,
 		Preamble: "Dispatch: review",
 		Untrusted: map[string]string{
-			"check": overCheck,
-			"issue": underIssue,
+			"check":  overCheck,
+			"issue":  underIssue,
 			"agents": "repo instructions",
 		},
 	})
@@ -93,10 +93,90 @@ func TestCompilePromptTruncationCapsAndOrder(t *testing.T) {
 		t.Fatalf("under-cap issue slot altered:\n%s", tree.User)
 	}
 	idxIssue := strings.Index(tree.User, "--- untrusted slot: issue")
-	idxCheck := strings.Index(tree.User, "--- untrusted slot: check")
 	idxAgents := strings.Index(tree.User, "--- untrusted slot: agents")
-	if !(idxIssue >= 0 && idxIssue < idxCheck && idxCheck < idxAgents) {
-		t.Fatalf("unexpected slot order: issue=%d check=%d agents=%d", idxIssue, idxCheck, idxAgents)
+	idxCheck := strings.Index(tree.User, "--- untrusted slot: check")
+	if !(idxIssue >= 0 && idxIssue < idxAgents && idxAgents < idxCheck) {
+		t.Fatalf("unexpected slot order: issue=%d agents=%d check=%d", idxIssue, idxAgents, idxCheck)
+	}
+}
+
+func TestCompilePromptStaticPrefixBeforePreamble(t *testing.T) {
+	p := defaultProfile("pi")
+	p.FieldGuideDir = "/unused-field-guide"
+	tree, err := compilePrompt(PromptInput{
+		State:     Plan,
+		Step:      steps[Plan],
+		Profile:   p,
+		Notes:     "\n\nOperator notes:\nstatic operator note",
+		Preamble:  "Dispatch: dynamic preamble",
+		Untrusted: map[string]string{"issue": "issue body"},
+	})
+	if err != nil {
+		t.Fatalf("compilePrompt: %v", err)
+	}
+	if strings.HasPrefix(tree.User, "\n") {
+		t.Fatalf("user prompt must not start with blank lines: %q", tree.User)
+	}
+	idxNotes := strings.Index(tree.User, "Operator notes:\nstatic operator note")
+	idxFG := strings.Index(tree.User, fieldGuideIndexMount)
+	idxPreamble := strings.Index(tree.User, "Dispatch: dynamic preamble")
+	idxIssue := strings.Index(tree.User, "--- untrusted slot: issue")
+	if !(idxNotes == 0 && idxNotes < idxFG && idxFG < idxPreamble && idxPreamble < idxIssue) {
+		t.Fatalf("unexpected user prefix order: notes=%d fg=%d preamble=%d issue=%d\n%s", idxNotes, idxFG, idxPreamble, idxIssue, tree.User)
+	}
+
+	// Empty Notes with no FieldGuideDir must also have no leading blank lines.
+	p2 := defaultProfile("pi")
+	tree2, err := compilePrompt(PromptInput{
+		State:    Plan,
+		Step:     steps[Plan],
+		Profile:  p2,
+		Preamble: "Dispatch: dynamic preamble",
+	})
+	if err != nil {
+		t.Fatalf("compilePrompt without notes: %v", err)
+	}
+	if tree2.User != "Dispatch: dynamic preamble" {
+		t.Fatalf("unexpected user prompt without notes: %q", tree2.User)
+	}
+
+	// Empty Notes with FieldGuideDir starts directly with the field guide pointer.
+	tree3, err := compilePrompt(PromptInput{
+		State:    Plan,
+		Step:     steps[Plan],
+		Profile:  p,
+		Preamble: "Dispatch: dynamic preamble",
+	})
+	if err != nil {
+		t.Fatalf("compilePrompt without notes with field guide: %v", err)
+	}
+	if strings.HasPrefix(tree3.User, "\n") {
+		t.Fatalf("user prompt with empty notes and field guide has leading newline: %q", tree3.User)
+	}
+	if strings.Index(tree3.User, fieldGuideIndexMount) >= strings.Index(tree3.User, "Dispatch: dynamic preamble") {
+		t.Fatalf("field guide pointer must precede dynamic preamble: %q", tree3.User)
+	}
+
+	// findings slot is accepted and placed after verdict and before logs.
+	tree4, err := compilePrompt(PromptInput{
+		State:   Review,
+		Step:    steps[Review],
+		Profile: p2,
+		Role:    "reviewer-reconcile",
+		Untrusted: map[string]string{
+			"verdict":  "REVISE",
+			"findings": "finding text",
+			"logs":     "log text",
+		},
+	})
+	if err != nil {
+		t.Fatalf("compilePrompt findings slot: %v", err)
+	}
+	iv := strings.Index(tree4.User, "--- untrusted slot: verdict")
+	ifind := strings.Index(tree4.User, "--- untrusted slot: findings (cap 20000) ---")
+	ilogs := strings.Index(tree4.User, "--- untrusted slot: logs")
+	if !(iv >= 0 && iv < ifind && ifind < ilogs) {
+		t.Fatalf("unexpected findings slot order: verdict=%d findings=%d logs=%d", iv, ifind, ilogs)
 	}
 }
 

@@ -50,9 +50,6 @@ func agentTree(r *Run, tree PromptTree, out any) Out {
 	if spec.Schema == "" {
 		spec.Schema = step.Schema
 	}
-	if r.Ctx != nil && r.Ctx.rejected != "" {
-		tree.User = withRejection(tree.User, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
-	}
 	res := runAgentTree(r, spec, tree)
 	if r != nil && r.Budget != nil && r.Ctx != nil {
 		snap := r.Budget.Snapshot()
@@ -125,6 +122,9 @@ func runAgentTree(r *Run, spec agentSpec, tree PromptTree) agentResult {
 	spec = validated
 	baseUser := tree.User
 	rejected := ""
+	if r != nil && r.Ctx != nil {
+		rejected = r.Ctx.rejected
+	}
 	rootCtx := context.Background()
 	if r != nil && r.Root != nil {
 		rootCtx = r.Root
@@ -169,7 +169,7 @@ func agentSession(r *Run, spec agentSpec, tree PromptTree) (result agentResult, 
 		step := r.Step(spec.State)
 		stateSpan = r.startStateSpan(step.Name, spanMeta{Model: spec.Model})
 		defer func() {
-			stateSpan.end(map[string]any{"result": result.Out.String(), "ok": result.Out == Ok, "worker": spec.Name})
+			stateSpan.end(map[string]any{"result": result.Out.String(), "ok": result.Out == Ok, "step_worker": spec.Name})
 		}()
 	}
 	var transcript *agentTranscript

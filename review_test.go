@@ -254,37 +254,126 @@ func TestReviewPanelConflictDetectionAndValidation(t *testing.T) {
 	if err := validateReconciledFindings([]ReviewFinding{b1}, []ReviewFinding{b1, extra}); err == nil {
 		t.Fatal("expected extra finding to fail validateReconciledFindings")
 	}
+
+	// Disjoint blockers across lenses union cleanly without triggering conflict/reconcile.
+	disjoint := ReviewFinding{Severity: "blocker", Path: "b.go", Line: 20, Problem: "missing auth check", Fix: "verify token"}
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r-corr", Lens: "correctness", Out: "ok", Verdict: "REVISE", Findings: []ReviewFinding{b1}},
+		{Reviewer: "r-sec", Lens: "security", Out: "ok", Verdict: "REVISE", Findings: []ReviewFinding{disjoint}},
+	}, 2, false)
+	if agg.needsReconcile || agg.out != Fail || agg.verdict != "REVISE" || len(agg.blockers) != 2 {
+		t.Fatalf("disjoint blockers: needsReconcile=%v out=%v verdict=%q blockers=%+v", agg.needsReconcile, agg.out, agg.verdict, agg.blockers)
+	}
+	if !strings.Contains(agg.feedback, "use mutex") || !strings.Contains(agg.feedback, "verify token") {
+		t.Fatalf("disjoint blockers missing from feedback: %q", agg.feedback)
+	}
+
+	// Normalized identical fixes for the same blocker identity do not conflict.
+	b1Whitespace := ReviewFinding{Severity: "blocker", Path: "a.go", Line: 10, Problem: "race", Fix: "  use   mutex "}
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "REVISE", Findings: []ReviewFinding{b1}},
+		{Reviewer: "r2", Out: "ok", Verdict: "REVISE", Findings: []ReviewFinding{b1Whitespace}},
+	}, 2, false)
+	if agg.needsReconcile || agg.out != Fail {
+		t.Fatalf("whitespace-normalized identical fixes should not conflict: needsReconcile=%v out=%v", agg.needsReconcile, agg.out)
+	}
+}
+
+func TestReviewPanelQuorumSurvival(t *testing.T) {
+	nitValid := ReviewFinding{Severity: "nit", Path: "a.go", Line: 2, Problem: "valid nit", Fix: "rename"}
+	nitFailed := ReviewFinding{Severity: "nit", Path: "b.go", Line: 3, Problem: "failed nit", Fix: "ignore"}
+
+	// 3 reviewers, quorum=2: survives 1 timeout.
+	agg := aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "PASS", Reasons: []string{"ok"}, Nits: []ReviewFinding{nitValid}},
+		{Reviewer: "r2", Out: "ok", Verdict: "PASS", Reasons: []string{"ok"}},
+		{Reviewer: "r3", Out: "timeout", Nits: []ReviewFinding{nitFailed}},
+	}, 2, false)
+	if agg.out != Pass || agg.verdict != "PASS" {
+		t.Fatalf("3 reviewers quorum=2 with 1 timeout: got (%v, %s), want (Pass, PASS)", agg.out, agg.verdict)
+	}
+	if len(agg.nits) != 1 || agg.nits[0].Problem != "valid nit" {
+		t.Fatalf("expected only nits from valid reviewers, got %+v", agg.nits)
+	}
+
+	// 3 reviewers, quorum=2: survives 1 invalid.
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "PASS", Reasons: []string{"ok"}},
+		{Reviewer: "r2", Out: "ok", Verdict: "REVISE", Findings: []ReviewFinding{{Severity: "blocker", Path: "x.go", Line: 4, Problem: "bug", Fix: "fix"}}},
+		{Reviewer: "r3", Out: "invalid", Err: "bad json"},
+	}, 2, false)
+	if agg.out != Fail || agg.verdict != "REVISE" {
+		t.Fatalf("3 reviewers quorum=2 with 1 invalid: got (%v, %s), want (Fail, REVISE)", agg.out, agg.verdict)
+	}
+
+	// 3 reviewers, quorum=2: 1 valid + 1 timeout + 1 invalid -> below quorum, Timeout wins over Invalid.
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "PASS"},
+		{Reviewer: "r2", Out: "invalid", Err: "bad json"},
+		{Reviewer: "r3", Out: "timeout"},
+	}, 2, false)
+	if agg.out != Timeout {
+		t.Fatalf("below quorum with timeout+invalid: got %v, want Timeout", agg.out)
+	}
+
+	// Cancelled always fails closed even when quorum is otherwise met.
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "PASS"},
+		{Reviewer: "r2", Out: "ok", Verdict: "PASS"},
+		{Reviewer: "r3", Out: "cancelled"},
+	}, 2, false)
+	if agg.out != Cancelled {
+		t.Fatalf("cancelled with quorum met: got %v, want Cancelled", agg.out)
+	}
+
+	// OverBudget always fails closed even when quorum is otherwise met.
+	agg = aggregateReview([]ReviewOutcome{
+		{Reviewer: "r1", Out: "ok", Verdict: "PASS"},
+		{Reviewer: "r2", Out: "ok", Verdict: "PASS"},
+		{Reviewer: "r3", Out: "over-budget"},
+	}, 2, false)
+	if agg.out != OverBudget {
+		t.Fatalf("over-budget with quorum met: got %v, want OverBudget", agg.out)
+	}
 }
 
 func TestReviewLensPromptsAndReReview(t *testing.T) {
 	p := defaultProfile("pi")
 	for _, lens := range []string{"correctness", "contracts", "simplicity", "security"} {
-		sys, err := rolePromptFor(p, agentSpec{
-			State:  Review,
-			Name:   lens,
-			Role:   "reviewer",
-			Lens:   lens,
-			Schema: reviewSchema,
+		st := steps[Review]
+		st.Role = "reviewer"
+		st.Schema = reviewSchema
+		tree, err := compilePrompt(PromptInput{
+			State:   Review,
+			Step:    st,
+			Profile: p,
+			Role:    "reviewer",
+			Lens:    lens,
 		})
 		if err != nil {
-			t.Fatalf("rolePromptFor(%s): %v", lens, err)
+			t.Fatalf("compilePrompt(%s): %v", lens, err)
 		}
+		sys := tree.System
 		if !strings.Contains(strings.ToLower(sys), "lens: "+lens) {
-			t.Fatalf("rolePromptFor(%s) missing lens header", lens)
+			t.Fatalf("compilePrompt(%s) missing lens header", lens)
 		}
 		if !strings.Contains(strings.ToLower(sys), "scope") || !strings.Contains(strings.ToLower(sys), "re-review") {
-			t.Fatalf("rolePromptFor(%s) missing scope/re-review guidance", lens)
+			t.Fatalf("compilePrompt(%s) missing scope/re-review guidance", lens)
 		}
 	}
-	recSys, err := rolePromptFor(p, agentSpec{
-		State:  Review,
-		Name:   "review.reconcile",
-		Role:   "reviewer-reconcile",
-		Schema: reconcileSchema,
+	recStep := steps[Review]
+	recStep.Role = "reviewer-reconcile"
+	recStep.Schema = reconcileSchema
+	recTree, err := compilePrompt(PromptInput{
+		State:   Review,
+		Step:    recStep,
+		Profile: p,
+		Role:    "reviewer-reconcile",
 	})
 	if err != nil {
-		t.Fatalf("rolePromptFor(reviewer-reconcile): %v", err)
+		t.Fatalf("compilePrompt(reviewer-reconcile): %v", err)
 	}
+	recSys := recTree.System
 	if !strings.Contains(recSys, "Never drop any blocker finding") {
 		t.Fatalf("reconcile prompt missing invariant: %s", recSys)
 	}
@@ -394,5 +483,62 @@ func TestReviewPanelParallelThreeIntegration(t *testing.T) {
 		if wr.Out != Ok {
 			t.Fatalf("worker %d failed: %v %v", i, wr.Out, wr.Err)
 		}
+	}
+}
+
+func TestRunReviewReconcileUsesUntrustedFindingsSlot(t *testing.T) {
+	bin := t.TempDir()
+	captured := filepath.Join(t.TempDir(), "captured-prompt.md")
+	one := 0.05
+	b1 := ReviewFinding{Severity: "blocker", Path: "a.go", Line: 10, Problem: "race", Fix: "use mutex"}
+	b2 := ReviewFinding{Severity: "blocker", Path: "a.go", Line: 10, Problem: "race", Fix: "use channel"}
+	reconcileJSON, _ := json.Marshal(map[string]any{
+		"verdict":  "REVISE",
+		"reasons":  []string{"merged"},
+		"findings": []ReviewFinding{{Severity: "blocker", Path: "a.go", Line: 10, Problem: "race", Fix: "use mutex or channel"}},
+	})
+	body := "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    @*) cp \"${arg#@}\" \"" + captured + "\" ;;\n  esac\ndone\nprintf '%s' '" + strings.ReplaceAll(piOutput(t, string(reconcileJSON), &one), "'", "'\\''") + "'\n"
+	writeFile(t, filepath.Join(bin, "pi"), body, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	p := defaultProfile("pi")
+	p.Review.ReconcileModel = piDecisionModel
+	r, err := NewRun(RunID{Repo: t.TempDir(), Issue: 101, Attempt: 0}, p, context.Background(), RunOptions{
+		ScratchDir: t.TempDir(),
+		Sandbox:    SandboxConfig{Off: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Ctx.rejected = "stale rejection from prior invalid round"
+
+	outcomes := []ReviewOutcome{
+		{Reviewer: "r1", Lens: "correctness", Model: piDecisionModel, Verdict: "REVISE", Findings: []ReviewFinding{b1}},
+		{Reviewer: "r2", Lens: "security", Model: piWorkModel, Verdict: "REVISE", Findings: []ReviewFinding{b2}},
+	}
+	out, _, _, _ := runReviewReconcile(r, outcomes, []ReviewFinding{b1, b2})
+	if out != Fail {
+		t.Fatalf("runReviewReconcile out = %v, want Fail", out)
+	}
+	gotBytes, err := os.ReadFile(captured)
+	if err != nil {
+		t.Fatalf("read captured prompt: %v", err)
+	}
+	got := string(gotBytes)
+	const preamble = "Reconcile conflicting REVISE blocker findings from the review panel."
+	const slotStart = "--- untrusted slot: findings (cap 20000) ---"
+	const slotEnd = "--- end untrusted slot: findings ---"
+	idxPreamble := strings.Index(got, preamble)
+	idxStart := strings.Index(got, slotStart)
+	idxEnd := strings.Index(got, slotEnd)
+	if !(idxPreamble >= 0 && idxPreamble < idxStart && idxStart < idxEnd) {
+		t.Fatalf("expected preamble before untrusted findings slot:\n%s", got)
+	}
+	slotBody := got[idxStart:idxEnd]
+	if !strings.Contains(slotBody, "use mutex") || !strings.Contains(slotBody, "use channel") {
+		t.Fatalf("expected conflicting findings inside untrusted slot:\n%s", slotBody)
+	}
+	if strings.Contains(got[:idxStart], "use mutex") || strings.Contains(got[:idxStart], "use channel") {
+		t.Fatalf("reviewer findings leaked into trusted prefix before untrusted slot:\n%s", got[:idxStart])
 	}
 }

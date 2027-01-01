@@ -30,6 +30,7 @@ const (
 // ManagementLogEntry is one append-only operation log record.
 type ManagementLogEntry struct {
 	Seq           uint64          `json:"seq"`
+	Scope         string          `json:"scope,omitempty"`
 	FencingToken  uint64          `json:"fencing_token,omitempty"`
 	Timestamp     time.Time       `json:"timestamp"`
 	Kind          string          `json:"kind"` // op-pending | op-done | op-error | item-update | preview-update | state-error
@@ -58,6 +59,8 @@ type ManagementStore interface {
 	AppendOp(ctx context.Context, entry ManagementLogEntry) error
 	SaveSnapshot(ctx context.Context, state managementState) error
 	Compact(ctx context.Context, state managementState) error
+	LastSeq() uint64
+	ShouldCompact() bool
 	AcquireLease(ctx context.Context, holder, hostID string, ttl time.Duration) (ManagementLease, error)
 	RenewLease(ctx context.Context, lease ManagementLease, ttl time.Duration) (ManagementLease, error)
 	ReleaseLease(ctx context.Context, lease ManagementLease) error
@@ -69,6 +72,8 @@ type fileManagementStore struct {
 	dir              string
 	compactThreshold int
 	now              func() time.Time
+	lastSeq          uint64
+	opCount          int
 }
 
 func newFileManagementStore(dir string) *fileManagementStore {
@@ -86,30 +91,20 @@ func (s *fileManagementStore) clock() time.Time {
 	return time.Now()
 }
 
+func (s *fileManagementStore) LastSeq() uint64 {
+	return s.lastSeq
+}
+
+func (s *fileManagementStore) ShouldCompact() bool {
+	threshold := s.compactThreshold
+	if threshold <= 0 {
+		threshold = defaultCompactThreshold
+	}
+	return s.opCount >= threshold
+}
+
 func (s *fileManagementStore) WithLock(ctx context.Context, f func() error) error {
-	if err := os.MkdirAll(s.dir, privateDirMode); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, privateFileMode)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	for {
-		if err = lockFile(lock); err == nil {
-			break
-		}
-		if !isLockHeld(err) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	defer unlockFile(lock)
-	return f()
+	return withFileLock(ctx, filepath.Join(s.dir, "lock"), f)
 }
 
 func emptyManagementState(scope string) managementState {
@@ -141,6 +136,8 @@ func (s *fileManagementStore) Load(ctx context.Context, scope string) (managemen
 	} else if !os.IsNotExist(err) {
 		return managementState{}, err
 	}
+	s.lastSeq = state.LastOpSeq
+	s.opCount = 0
 	if err := s.replayOpLog(&state); err != nil {
 		return managementState{}, err
 	}
@@ -158,6 +155,8 @@ func (s *fileManagementStore) replayOpLog(state *managementState) error {
 	}
 	defer f.Close()
 
+	var count int
+	maxSeq := state.LastOpSeq
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -170,12 +169,30 @@ func (s *fileManagementStore) replayOpLog(state *managementState) error {
 			// A crash mid-append can leave a truncated trailing line; stop replay at the corrupt tail.
 			break
 		}
+		if entry.Scope != "" && entry.Scope != state.Scope {
+			return fmt.Errorf("incomplete management journal: scope mismatch")
+		}
+		count++
+		if entry.Seq > maxSeq {
+			maxSeq = entry.Seq
+		}
 		applyLogEntry(state, entry)
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if maxSeq > state.LastOpSeq {
+		state.LastOpSeq = maxSeq
+	}
+	s.lastSeq = maxSeq
+	s.opCount = count
+	return nil
 }
 
 func applyLogEntry(state *managementState, entry ManagementLogEntry) {
+	if entry.Seq > state.LastOpSeq {
+		state.LastOpSeq = entry.Seq
+	}
 	switch entry.Kind {
 	case "op-pending":
 		if entry.OpID != "" {
@@ -239,7 +256,14 @@ func (s *fileManagementStore) AppendOp(ctx context.Context, entry ManagementLogE
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if entry.Seq > s.lastSeq {
+		s.lastSeq = entry.Seq
+	}
+	s.opCount++
+	return nil
 }
 
 func (s *fileManagementStore) SaveSnapshot(ctx context.Context, state managementState) error {
@@ -249,25 +273,31 @@ func (s *fileManagementStore) SaveSnapshot(ctx context.Context, state management
 	if err := writeJSONAtomic(filepath.Join(s.dir, snapshotFileName), state, true); err != nil {
 		return err
 	}
-	// Keep legacy state.json updated for backward compatibility with existing tools/tests.
-	if err := writeJSONAtomic(filepath.Join(s.dir, legacyStateFileName), state, true); err != nil {
+	// Snapshot now contains the full state; reset oplog so older entries are never replayed over it.
+	if err := s.resetOpLog(); err != nil {
 		return err
 	}
-	// Snapshot now contains the full state; reset oplog so older entries are never replayed over it.
-	return s.resetOpLog()
+	s.opCount = 0
+	s.lastSeq = state.LastOpSeq
+	return nil
 }
 
 func (s *fileManagementStore) Compact(ctx context.Context, state managementState) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if s.lastSeq > state.LastOpSeq {
+		state.LastOpSeq = s.lastSeq
+	}
 	if err := writeJSONAtomic(filepath.Join(s.dir, snapshotFileName), state, true); err != nil {
 		return err
 	}
-	if err := writeJSONAtomic(filepath.Join(s.dir, legacyStateFileName), state, true); err != nil {
+	if err := s.resetOpLog(); err != nil {
 		return err
 	}
-	return s.resetOpLog()
+	s.opCount = 0
+	s.lastSeq = state.LastOpSeq
+	return nil
 }
 
 func (s *fileManagementStore) resetOpLog() error {

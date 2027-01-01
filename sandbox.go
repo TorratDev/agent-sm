@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const defaultSandboxImage = "agent-sm-pi"
@@ -20,8 +21,12 @@ const defaultSandboxImage = "agent-sm-pi"
 // sandboxed returns the command that runs `pi args` for one step. repo is the worktree, writable
 // only when the step edits; files is the directory holding the prompt files that args name.
 func sandboxed(ctx context.Context, cfg SandboxConfig, p Profile, repo, files string, writable bool, scratch ScratchMount, args []string) (*exec.Cmd, error) {
+	dir := repo
+	if dir == "" {
+		dir = files
+	}
 	if cfg.Off {
-		cmd := process(ctx, repo, "pi", args...)
+		cmd := process(ctx, dir, "pi", args...)
 		cmd.Env = cleanAgentEnv(p)
 		if !writable {
 			cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
@@ -35,18 +40,33 @@ func sandboxed(ctx context.Context, cfg SandboxConfig, p Profile, repo, files st
 		if err := os.MkdirAll(root, 0o700); err != nil {
 			return nil, err
 		}
-		// shortcut: a crashed run leaves its directory here; sweep root at serve start if leftovers pile up.
 		tmp, err := os.MkdirTemp(root, "")
 		if err != nil {
 			return nil, err
 		}
-		context.AfterFunc(ctx, func() { os.RemoveAll(tmp) }) // the caller cancels ctx once pi has exited
-		b, err := bwrapArgs(p, repo, files, tmp, writable, scratch)
+		lockF, err := os.OpenFile(filepath.Join(tmp, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
-			os.RemoveAll(tmp)
+			_ = os.RemoveAll(tmp)
 			return nil, err
 		}
-		cmd := process(ctx, repo, "bwrap", append(append(b, "--", "pi"), args...)...)
+		if err := lockFile(lockF); err != nil {
+			_ = lockF.Close()
+			_ = os.RemoveAll(tmp)
+			return nil, err
+		}
+		cleanup := func() {
+			_ = unlockFile(lockF)
+			_ = lockF.Close()
+			_ = os.RemoveAll(tmp)
+		}
+		b, err := bwrapArgs(p, repo, files, tmp, writable, scratch)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		var once sync.Once
+		context.AfterFunc(ctx, func() { once.Do(cleanup) }) // the caller cancels ctx once pi has exited
+		cmd := process(ctx, dir, "bwrap", append(append(b, "--", "pi"), args...)...)
 		cmd.Env = sandboxEnv(p)
 		if !writable {
 			cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
@@ -62,7 +82,7 @@ func sandboxed(ctx context.Context, cfg SandboxConfig, p Profile, repo, files st
 		if err != nil {
 			return nil, err
 		}
-		cmd := process(ctx, repo, "podman", pArgs...)
+		cmd := process(ctx, dir, "podman", pArgs...)
 		cmd.Env = sandboxEnv(p)
 		kill := cmd.Cancel
 		// Killing the podman client leaves the container running; remove it as well.
@@ -94,10 +114,35 @@ func sandboxPreflight(cfg SandboxConfig) error {
 	return nil
 }
 
-// bwrapOverlay reports whether the installed bwrap can mount overlays (0.11+).
+// bwrapOverlay reports whether the installed bwrap can mount overlays (0.11+)
+// under the current unprivileged/userns policy.
 var bwrapOverlay = sync.OnceValue(func() bool {
-	out, _ := exec.Command("bwrap", "--help").CombinedOutput()
-	return strings.Contains(string(out), "--overlay-src")
+	out, err := exec.Command("bwrap", "--help").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--overlay-src") {
+		return false
+	}
+	probeDir, err := os.MkdirTemp("", "agent-sm-overlay-probe-*")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(probeDir)
+	lower := filepath.Join(probeDir, "lower")
+	upper := filepath.Join(probeDir, "upper")
+	work := filepath.Join(probeDir, "work")
+	if err := errors.Join(os.MkdirAll(lower, 0o700), os.MkdirAll(upper, 0o700), os.MkdirAll(work, 0o700)); err != nil {
+		return false
+	}
+	err = exec.Command("bwrap",
+		"--unshare-all",
+		"--ro-bind-try", "/usr", "/usr",
+		"--ro-bind-try", "/bin", "/bin",
+		"--ro-bind-try", "/lib", "/lib",
+		"--ro-bind-try", "/lib64", "/lib64",
+		"--overlay-src", lower,
+		"--overlay", upper, work, lower,
+		"--", "true",
+	).Run()
+	return err == nil
 })
 
 // sandboxEnvAllow is the complete set of host variables an agent session inherits.
@@ -136,16 +181,78 @@ func sandboxCacheDir(repo string) string {
 	return filepath.Join(scratchRoot(), "sandbox-cache", "jobs", hex.EncodeToString(sum[:8]))
 }
 
-// sweepSandboxTmp removes session directories left behind by crashed runs. `serve` calls it on
-// startup, when no session from a previous server can still be using them.
+const sandboxCacheMaxAge = 7 * 24 * time.Hour
+
+func isDirLocked(dir string) bool {
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := lockFile(f); err != nil {
+		return isLockHeld(err)
+	}
+	_ = unlockFile(f)
+	return false
+}
+
+// sweepSandboxTmp removes unlocked session directories left behind by crashed runs,
+// skipping any directory held by an active concurrent process, and prunes stale sandbox caches.
 func sweepSandboxTmp() {
 	root := filepath.Join(scratchRoot(), "sandbox-tmp")
-	entries, err := os.ReadDir(root)
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			dir := filepath.Join(root, entry.Name())
+			if isDirLocked(dir) {
+				continue
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}
+	sweepSandboxCache()
+}
+
+// sweepSandboxCache removes unlocked sandbox-cache/jobs/<hash> directories whose recorded
+// repo.path no longer exists or that are older than 7 days.
+func sweepSandboxCache() {
+	jobsRoot := filepath.Join(scratchRoot(), "sandbox-cache", "jobs")
+	entries, err := os.ReadDir(jobsRoot)
 	if err != nil {
 		return
 	}
+	cutoff := time.Now().Add(-sandboxCacheMaxAge)
 	for _, entry := range entries {
-		_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+		if !entry.IsDir() {
+			continue
+		}
+		dir := filepath.Join(jobsRoot, entry.Name())
+		if isDirLocked(dir) {
+			continue
+		}
+		remove := false
+		repoPathFile := filepath.Join(dir, "repo.path")
+		if b, err := os.ReadFile(repoPathFile); err == nil {
+			target := strings.TrimSpace(string(b))
+			if target != "" {
+				if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
+					remove = true
+				}
+			}
+		}
+		if !remove {
+			if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
+				remove = true
+			}
+			if st, err := os.Stat(repoPathFile); err == nil && st.ModTime().After(cutoff) {
+				remove = false
+			}
+		}
+		if remove {
+			_ = os.RemoveAll(dir)
+		}
 	}
 }
 
@@ -159,6 +266,34 @@ func sweepSandboxTmp() {
 // so a compromised agent can read (but not rotate) the host's model credential. Planned
 // hardening is a per-job credential broker or short-lived scoped token instead of mounting the
 // host's auth.json directly; see README "Sandbox credentials".
+type cachedGoEnv struct {
+	goroot     string
+	gomodcache string
+	gocache    string
+}
+
+var (
+	goEnvCache  sync.Map
+	gitDirCache sync.Map
+)
+
+func lookupGoEnv() cachedGoEnv {
+	key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s",
+		os.Getenv("HOME"), os.Getenv("GOPATH"), os.Getenv("GOMODCACHE"),
+		os.Getenv("GOCACHE"), os.Getenv("XDG_CACHE_HOME"))
+	if cached, ok := goEnvCache.Load(key); ok {
+		return cached.(cachedGoEnv)
+	}
+	if out, err := exec.Command("go", "env", "GOROOT", "GOMODCACHE", "GOCACHE").Output(); err == nil {
+		if v := strings.Split(strings.TrimSpace(string(out)), "\n"); len(v) == 3 {
+			res := cachedGoEnv{goroot: v[0], gomodcache: v[1], gocache: v[2]}
+			goEnvCache.Store(key, res)
+			return res
+		}
+	}
+	return cachedGoEnv{}
+}
+
 func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch ScratchMount) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -184,42 +319,42 @@ func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch 
 			ro(dir)
 		}
 	}
-	var goroot, gomodcache, gocache string
-	if out, err := exec.Command("go", "env", "GOROOT", "GOMODCACHE", "GOCACHE").Output(); err == nil {
-		if v := strings.Split(strings.TrimSpace(string(out)), "\n"); len(v) == 3 {
-			goroot, gomodcache, gocache = v[0], v[1], v[2]
+	if repo != "" {
+		ge := lookupGoEnv()
+		if ge.goroot != "" && within(home, ge.goroot) {
+			ro(ge.goroot)
 		}
-	}
-	if goroot != "" && within(home, goroot) {
-		ro(goroot)
-	}
-	// Toolchain installs without credentials in them.
-	ro(filepath.Join(home, ".rustup"))
-	ro(filepath.Join(home, ".dotnet"))
-	// Module, build and crate caches: the agent writes only agent-sm's own cache, never the host's,
-	// so it cannot poison what the host's checks build with, and its downloads persist between
-	// steps. With bwrap 0.11+ the host's cache is the read-only layer underneath, so what the host
-	// already downloaded is not fetched again.
-	cache := sandboxCacheDir(repo)
-	for _, c := range []struct{ name, dst string }{
-		{"go-mod", gomodcache}, {"go-build", gocache},
-		{"cargo-registry", filepath.Join(home, ".cargo", "registry")},
-		{"cargo-git", filepath.Join(home, ".cargo", "git")},
-		{"nuget", filepath.Join(home, ".nuget", "packages")},
-	} {
-		if c.dst == "" {
-			continue // no Go toolchain
+		// Toolchain installs without credentials in them.
+		ro(filepath.Join(home, ".rustup"))
+		ro(filepath.Join(home, ".dotnet"))
+		// Module, build and crate caches: the agent writes only agent-sm's own cache, never the host's,
+		// so it cannot poison what the host's checks build with, and its downloads persist between
+		// steps. With bwrap 0.11+ the host's cache is the read-only layer underneath, so what the host
+		// already downloaded is not fetched again.
+		cache := sandboxCacheDir(repo)
+		if err := os.MkdirAll(cache, 0o700); err == nil {
+			_ = os.WriteFile(filepath.Join(cache, "repo.path"), []byte(filepath.Clean(repo)), 0o600)
 		}
-		upper, work := filepath.Join(cache, c.name, "upper"), filepath.Join(cache, c.name, "work")
-		if err := errors.Join(os.MkdirAll(upper, 0o700), os.MkdirAll(work, 0o700)); err != nil {
-			return nil, err
-		}
-		if st, err := os.Stat(c.dst); err == nil && st.IsDir() && bwrapOverlay() {
-			// Each job has its own upper/work pair under sandboxCacheDir(repo), so concurrent
-			// sessions never share a writable overlay layer.
-			args = append(args, "--overlay-src", c.dst, "--overlay", upper, work, c.dst)
-		} else {
-			args = append(args, "--bind", upper, c.dst)
+		for _, c := range []struct{ name, dst string }{
+			{"go-mod", ge.gomodcache}, {"go-build", ge.gocache},
+			{"cargo-registry", filepath.Join(home, ".cargo", "registry")},
+			{"cargo-git", filepath.Join(home, ".cargo", "git")},
+			{"nuget", filepath.Join(home, ".nuget", "packages")},
+		} {
+			if c.dst == "" {
+				continue // no Go toolchain
+			}
+			upper, work := filepath.Join(cache, c.name, "upper"), filepath.Join(cache, c.name, "work")
+			if err := errors.Join(os.MkdirAll(upper, 0o700), os.MkdirAll(work, 0o700)); err != nil {
+				return nil, err
+			}
+			if st, err := os.Stat(c.dst); err == nil && st.IsDir() && bwrapOverlay() {
+				// Each job has its own upper/work pair under sandboxCacheDir(repo), so concurrent
+				// sessions never share a writable overlay layer.
+				args = append(args, "--overlay-src", c.dst, "--overlay", upper, work, c.dst)
+			} else {
+				args = append(args, "--bind", upper, c.dst)
+			}
 		}
 	}
 	// pi's managed install and login. Its own state directory stays writable (it takes locks there).
@@ -230,13 +365,15 @@ func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch 
 	for _, f := range []string{"bin", "install", "auth.json", "settings.json", "models-store.json"} {
 		ro(filepath.Join(agentDir, f))
 	}
-	for _, d := range profile.AddDirs {
-		ro(d)
-	}
-	// Linked files are symlinks into the main checkout, which the empty home would otherwise hide.
-	for _, f := range linkNames(profile.Links) {
-		if t, err := filepath.EvalSymlinks(filepath.Join(repo, f)); err == nil && !within(repo, t) {
-			ro(t)
+	if repo != "" {
+		for _, d := range profile.AddDirs {
+			ro(d)
+		}
+		// Linked files are symlinks into the main checkout, which the empty home would otherwise hide.
+		for _, f := range linkNames(profile.Links) {
+			if t, err := filepath.EvalSymlinks(filepath.Join(repo, f)); err == nil && !within(repo, t) {
+				ro(t)
+			}
 		}
 	}
 	ro(files)
@@ -261,6 +398,9 @@ func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch 
 	if scratch.ArtifactsHost != "" && scratch.ArtifactsGuest != "" {
 		args = append(args, "--ro-bind-try", scratch.ArtifactsHost, scratch.ArtifactsGuest)
 	}
+	if repo == "" {
+		return append(args, "--chdir", files), nil
+	}
 	if common, err := gitDir(repo, "--git-common-dir"); err == nil && !within(repo, common) {
 		ro(common) // a worktree's .git file points into the main checkout's .git
 	}
@@ -273,21 +413,28 @@ func bwrapArgs(profile Profile, repo, files, tmp string, writable bool, scratch 
 }
 
 // podmanArgs runs pi in the agent-sm-pi image with the worktree at /work and the prompt files at
-// /sm. Git there cannot follow the worktree's host path, so GIT_DIR points at the mounted .git.
+// /sm (or -w /sm with no repo mounted when repo is empty). Git there cannot follow the worktree's
+// host path, so GIT_DIR points at the mounted .git.
 func podmanArgs(profile Profile, repo, files string, writable bool, scratch ScratchMount, image, name string, args []string) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	mode := ":ro"
-	if writable {
-		mode = ""
+	p := []string{"run", "--rm", "-i", "--name", name}
+	if repo != "" {
+		mode := ":ro"
+		if writable {
+			mode = ""
+		}
+		p = append(p, "-v", repo+":/work"+mode, "-w", "/work")
+	} else {
+		p = append(p, "-w", "/sm")
 	}
-	p := []string{"run", "--rm", "-i", "--name", name,
-		"-v", repo + ":/work" + mode, "-w", "/work", "-v", files + ":/sm:ro",
-		"-v", filepath.Join(home, ".pi", "agent", "auth.json") + ":/root/.pi/agent/auth.json:ro",
+	p = append(p,
+		"-v", files+":/sm:ro",
+		"-v", filepath.Join(home, ".pi", "agent", "auth.json")+":/root/.pi/agent/auth.json:ro",
 		// The mounts belong to the host user, not the container's root.
-		"-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"}
+		"-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*")
 	if !writable {
 		p = append(p, "-e", "GIT_OPTIONAL_LOCKS=0")
 	}
@@ -307,25 +454,27 @@ func podmanArgs(profile Profile, repo, files string, writable bool, scratch Scra
 			p = append(p, "-v", scratch.ArtifactsHost+":"+scratch.ArtifactsGuest+":ro")
 		}
 	}
-	gd, gerr := gitDir(repo, "--git-dir")
-	common, cerr := gitDir(repo, "--git-common-dir")
-	if gerr == nil && cerr == nil {
-		if rel, err := filepath.Rel(repo, gd); err == nil && filepath.IsLocal(rel) {
-			p = append(p, "-e", "GIT_DIR=/work/"+filepath.ToSlash(rel))
-		} else if rel, err := filepath.Rel(common, gd); err == nil && (rel == "." || filepath.IsLocal(rel)) {
-			p = append(p, "-v", common+":/git:ro", "-e", "GIT_DIR=/git/"+filepath.ToSlash(rel))
+	if repo != "" {
+		gd, gerr := gitDir(repo, "--git-dir")
+		common, cerr := gitDir(repo, "--git-common-dir")
+		if gerr == nil && cerr == nil {
+			if rel, err := filepath.Rel(repo, gd); err == nil && filepath.IsLocal(rel) {
+				p = append(p, "-e", "GIT_DIR=/work/"+filepath.ToSlash(rel))
+			} else if rel, err := filepath.Rel(common, gd); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+				p = append(p, "-v", common+":/git:ro", "-e", "GIT_DIR=/git/"+filepath.ToSlash(rel))
+			}
+			p = append(p, "-e", "GIT_WORK_TREE=/work")
 		}
-		p = append(p, "-e", "GIT_WORK_TREE=/work")
-	}
-	// add_dirs read-only: under home at the same place in the container's home, so ~/x stays ~/x;
-	// anything else under /host (C:\x is /host/C/x).
-	for _, d := range profile.AddDirs {
-		v := filepath.VolumeName(d)
-		dst := path.Join("/host", filepath.ToSlash(strings.TrimSuffix(v, ":")), filepath.ToSlash(d[len(v):]))
-		if rel, err := filepath.Rel(home, d); err == nil && filepath.IsLocal(rel) {
-			dst = "/root/" + filepath.ToSlash(rel)
+		// add_dirs read-only: under home at the same place in the container's home, so ~/x stays ~/x;
+		// anything else under /host (C:\x is /host/C/x).
+		for _, d := range profile.AddDirs {
+			v := filepath.VolumeName(d)
+			dst := path.Join("/host", filepath.ToSlash(strings.TrimSuffix(v, ":")), filepath.ToSlash(d[len(v):]))
+			if rel, err := filepath.Rel(home, d); err == nil && filepath.IsLocal(rel) {
+				dst = "/root/" + filepath.ToSlash(rel)
+			}
+			p = append(p, "-v", d+":"+dst+":ro")
 		}
-		p = append(p, "-v", d+":"+dst+":ro")
 	}
 	if profile.FieldGuideDir != "" {
 		fgDir, err := validateFieldGuideDirRuntime(profile.FieldGuideDir, repo)
@@ -334,12 +483,14 @@ func podmanArgs(profile Profile, repo, files string, writable bool, scratch Scra
 		}
 		p = append(p, "-v", fgDir+":"+fieldGuideMount+":ro")
 	}
-	// Linked files: the worktree's symlinks point at host paths the container cannot follow, and a
-	// hard link would let a writable step change the main checkout's copy, so mount each read-only.
-	for _, f := range linkNames(profile.Links) {
-		if src := filepath.Join(repo, f); filepath.IsLocal(f) {
-			if st, err := os.Stat(src); err == nil && !st.IsDir() {
-				p = append(p, "-v", src+":/work/"+filepath.ToSlash(filepath.Clean(f))+":ro")
+	if repo != "" {
+		// Linked files: the worktree's symlinks point at host paths the container cannot follow, and a
+		// hard link would let a writable step change the main checkout's copy, so mount each read-only.
+		for _, f := range linkNames(profile.Links) {
+			if src := filepath.Join(repo, f); filepath.IsLocal(f) {
+				if st, err := os.Stat(src); err == nil && !st.IsDir() {
+					p = append(p, "-v", src+":/work/"+filepath.ToSlash(filepath.Clean(f))+":ro")
+				}
 			}
 		}
 	}
@@ -358,11 +509,25 @@ func podmanArgs(profile Profile, repo, files string, writable bool, scratch Scra
 }
 
 func gitDir(repo, flag string) (string, error) {
+	if repo == "" {
+		return "", fmt.Errorf("git rev-parse %s: empty repo", flag)
+	}
+	_, hasGitErr := os.Stat(filepath.Join(repo, ".git"))
+	cacheKey := filepath.Clean(repo) + "\x00" + flag
+	if hasGitErr == nil {
+		if cached, ok := gitDirCache.Load(cacheKey); ok {
+			return cached.(string), nil
+		}
+	}
 	out, err := shWithProfile(Profile{}, context.Background(), repo, "git", "rev-parse", "--path-format=absolute", flag)
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse %s: %s", flag, strings.TrimSpace(out))
 	}
-	return filepath.Clean(strings.TrimSpace(out)), nil
+	res := filepath.Clean(strings.TrimSpace(out))
+	if hasGitErr == nil {
+		gitDirCache.Store(cacheKey, res)
+	}
+	return res, nil
 }
 
 // within reports whether path is base or inside it.

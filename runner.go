@@ -19,27 +19,27 @@ import (
 
 // Job is one issue to process, started from the web page.
 type Job struct {
-	RunID      RunID             `json:"run_id"`
-	Attempt    int               `json:"attempt,omitempty"`
-	Issue      int               `json:"issue"`
-	IssueRef   IssueRef          `json:"issue_ref,omitzero"`
-	Repo       string            `json:"repo,omitempty"`
-	Publish    string            `json:"publish"` // "" (local only) or "pr"; merge is CLI-only
-	Budget     string            `json:"budget"`
-	Models     map[string]string `json:"models,omitempty"` // state -> model chosen on the page
-	Started    string            `json:"started,omitempty"`
-	Worktree   string            `json:"worktree,omitempty"`
-	Exit       string            `json:"exit,omitempty"`
-	Err        string            `json:"err,omitempty"`
-	Provider   string            `json:"provider,omitempty"`
-	Base       string            `json:"base,omitempty"`
-	Branch     string            `json:"branch,omitempty"`
-	Profile          *Profile `json:"-"`
-	Management       string   `json:"management,omitempty"`
-	IsRevision       bool     `json:"is_revision,omitempty"`
-	RevisionNote     string   `json:"revision_note,omitempty"`
-	AllowScopeChange bool     `json:"allow_scope_change,omitempty"`
-	PR               string   `json:"pr,omitempty"`
+	RunID            RunID             `json:"run_id"`
+	Attempt          int               `json:"attempt,omitempty"`
+	Issue            int               `json:"issue"`
+	IssueRef         IssueRef          `json:"issue_ref,omitzero"`
+	Repo             string            `json:"repo,omitempty"`
+	Publish          string            `json:"publish"` // "" (local only) or "pr"; merge is CLI-only
+	Budget           string            `json:"budget"`
+	Models           map[string]string `json:"models,omitempty"` // state -> model chosen on the page
+	Started          string            `json:"started,omitempty"`
+	Worktree         string            `json:"worktree,omitempty"`
+	Exit             string            `json:"exit,omitempty"`
+	Err              string            `json:"err,omitempty"`
+	Provider         string            `json:"provider,omitempty"`
+	Base             string            `json:"base,omitempty"`
+	Branch           string            `json:"branch,omitempty"`
+	Profile          *Profile          `json:"-"`
+	Management       string            `json:"management,omitempty"`
+	IsRevision       bool              `json:"is_revision,omitempty"`
+	RevisionNote     string            `json:"revision_note,omitempty"`
+	AllowScopeChange bool              `json:"allow_scope_change,omitempty"`
+	PR               string            `json:"pr,omitempty"`
 	// Replay fields (when ReplayOf != ""):
 	StartState           string         `json:"start_state,omitempty"`
 	StopAfterState       string         `json:"stop_after_state,omitempty"`
@@ -108,9 +108,7 @@ func agentModelsFor(profile Profile) map[string]string {
 	return m
 }
 
-func (r *Runner) Enqueue(jobs []Job) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *Runner) enqueueLocked(jobs []Job) {
 	if r.slots == nil {
 		r.slots = newSlots(1)
 	}
@@ -131,6 +129,12 @@ func (r *Runner) Enqueue(jobs []Job) {
 		r.working = true
 		go r.loop()
 	}
+}
+
+func (r *Runner) Enqueue(jobs []Job) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.enqueueLocked(jobs)
 }
 
 func (r *Runner) jobsConflict(a, b *Job) bool {
@@ -157,14 +161,8 @@ func (r *Runner) jobsConflict(a, b *Job) bool {
 	return false
 }
 
-// HasActiveLock reports whether any queued or running job conflicts with the given issue, worktree, PR, or replay source.
-func (r *Runner) HasActiveLock(repo string, issue int, worktree, pr, replayOf string) bool {
-	if r == nil {
-		return false
-	}
+func (r *Runner) hasActiveLockLocked(repo string, issue int, worktree, pr, replayOf string) bool {
 	probe := &Job{Repo: repo, Issue: issue, Worktree: worktree, PR: pr, ReplayOf: replayOf}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, x := range r.running {
 		if r.jobsConflict(x, probe) {
 			return true
@@ -176,6 +174,30 @@ func (r *Runner) HasActiveLock(repo string, issue int, worktree, pr, replayOf st
 		}
 	}
 	return false
+}
+
+// HasActiveLock reports whether any queued or running job conflicts with the given issue, worktree, PR, or replay source.
+func (r *Runner) HasActiveLock(repo string, issue int, worktree, pr, replayOf string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hasActiveLockLocked(repo, issue, worktree, pr, replayOf)
+}
+
+// EnqueueReplayIfUnlocked atomically checks active locks and enqueues job under r.mu.
+func (r *Runner) EnqueueReplayIfUnlocked(job Job, repo string, issue int, worktree, pr, runID string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hasActiveLockLocked(repo, issue, worktree, pr, runID) {
+		return false
+	}
+	r.enqueueLocked([]Job{job})
+	return true
 }
 
 // next is the index of the first queued job that does not conflict with any running job, or -1. Holds r.mu.
@@ -477,8 +499,13 @@ func (r *Runner) runOne(j *Job) {
 			return
 		}
 		eventsPath := filepath.Join(scratch, "events.jsonl")
-		logf, err := os.OpenFile(filepath.Join(scratch, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		logf, err := os.OpenFile(filepath.Join(scratch, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, privateFileMode)
 		if err != nil {
+			r.set(func() { j.Err = err.Error() })
+			return
+		}
+		if err := logf.Chmod(privateFileMode); err != nil {
+			_ = logf.Close()
 			r.set(func() { j.Err = err.Error() })
 			return
 		}
@@ -531,7 +558,7 @@ func (r *Runner) runOne(j *Job) {
 			}
 			if e.Err != "" {
 				diagnostic = e.Err
-				if e.Issue > 0 {
+				if e.Issue > 0 && e.Issue != j.Issue {
 					diagnostic += fmt.Sprintf(" (#%d)", e.Issue)
 				}
 			}
@@ -599,7 +626,7 @@ func (r *Runner) runOne(j *Job) {
 			return
 		}
 	}
-	logf, err := os.Create(filepath.Join(scratch, "run.log"))
+	logf, err := createPrivateLog(filepath.Join(scratch, "run.log"))
 	if err != nil {
 		r.set(func() { j.Err = err.Error() })
 		return
@@ -640,7 +667,7 @@ func (r *Runner) runOne(j *Job) {
 		}
 		if e.Err != "" {
 			diagnostic = e.Err
-			if e.Issue > 0 {
+			if e.Issue > 0 && e.Issue != j.Issue {
 				diagnostic += fmt.Sprintf(" (#%d)", e.Issue)
 			}
 		}

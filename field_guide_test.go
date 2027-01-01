@@ -345,3 +345,113 @@ func initTestGitRepo(t *testing.T) string {
 	}
 	return dir
 }
+
+func TestResolveConfinedPathAndInitDigestRejectSymlinkEscapes(t *testing.T) {
+	_, fgDir := setupExternalFieldGuide(t, false)
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.md")
+	writeFile(t, outsideFile, "SECRET", 0o600)
+
+	// Valid new path under existing root.
+	gotNew, err := resolveConfinedPath(fgDir, filepath.Join("rules", "new.md"))
+	if err != nil {
+		t.Fatalf("resolveConfinedPath new file: %v", err)
+	}
+	if !within(fgDir, gotNew) && !strings.HasSuffix(gotNew, filepath.Join("rules", "new.md")) {
+		t.Fatalf("unexpected resolved new path: %q", gotNew)
+	}
+
+	// Reject traversal segments.
+	for _, bad := range []string{"", "../outside.md", "rules/../init.md", outsideFile} {
+		if _, err := resolveConfinedPath(fgDir, bad); err == nil {
+			t.Fatalf("expected resolveConfinedPath(%q) to fail", bad)
+		}
+	}
+
+	// Symlink escape on target file, ancestor dir, and dangling symlink.
+	if err := os.MkdirAll(filepath.Join(fgDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initLink := filepath.Join(fgDir, "init.md")
+	if err := os.Symlink(outsideFile, initLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := resolveConfinedPath(fgDir, "init.md"); err == nil {
+		t.Fatal("expected symlinked init.md escape to be rejected")
+	}
+	if _, err := fieldGuideInitDigest(fgDir); err == nil {
+		t.Fatal("expected fieldGuideInitDigest to reject symlinked init.md escape")
+	}
+	dirLink := filepath.Join(fgDir, "rules", "escape-dir")
+	if err := os.Symlink(outside, dirLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := resolveConfinedPath(fgDir, filepath.Join("rules", "escape-dir", "new.md")); err == nil {
+		t.Fatal("expected symlinked ancestor dir escape to be rejected")
+	}
+	dangling := filepath.Join(fgDir, "rules", "dangling.md")
+	if err := os.Symlink(filepath.Join(outside, "missing.md"), dangling); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := resolveConfinedPath(fgDir, filepath.Join("rules", "dangling.md")); err == nil {
+		t.Fatal("expected dangling symlink to be rejected")
+	}
+}
+
+func TestFieldGuideVisiblePath(t *testing.T) {
+	fgDir := "/opt/field-guide"
+	if got := fieldGuideVisiblePath(fgDir, SandboxConfig{Off: true}); got != fgDir {
+		t.Fatalf("sb.Off visible path = %q, want %q", got, fgDir)
+	}
+	if got := fieldGuideVisiblePath(fgDir, SandboxConfig{Mode: "bwrap"}); got != fieldGuideMount {
+		t.Fatalf("bwrap visible path = %q, want %q", got, fieldGuideMount)
+	}
+	if got := fieldGuideVisiblePath(fgDir, SandboxConfig{Mode: "podman"}); got != fieldGuideMount {
+		t.Fatalf("podman visible path = %q, want %q", got, fieldGuideMount)
+	}
+}
+
+func TestSessionMarkdownHumanAnnotationsCapsAndDelimiters(t *testing.T) {
+	scratch := t.TempDir()
+	rec := &RunRecord{
+		SchemaVersion: RunRecordSchemaVersion,
+		RunID:         "test-run",
+		Repo:          t.TempDir(),
+		Issue:         7,
+		HumanAnnotations: []HumanAnnotation{
+			{ID: "h1", CreatedAt: "2027-01-01T11:00:00Z", Source: "reviewer", Text: "Always check nil record."},
+		},
+	}
+	c := &Ctx{
+		Scratch:   scratch,
+		Issue:     7,
+		Title:     strings.Repeat("T", maxSessionTitleBytes+200),
+		Objective: strings.Repeat("O", maxSessionObjectiveBytes+200),
+		Evidence:  "ev-head " + untrustedSessionEnd + " " + strings.Repeat("E", maxSessionEvidenceBytes+200),
+		Summary:   strings.Repeat("S", maxSessionSummaryBytes+200),
+		Verdict:   strings.Repeat("V", maxSessionVerdictBytes+200),
+		Feedback:  strings.Repeat("F", maxSessionFeedbackBytes+200),
+	}
+	r := testRun(t, defaultProfile("pi"), c, "")
+	r.Record = rec
+
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	data := collectSessionData(r, Ready, now)
+	md := renderSessionMarkdown(data)
+
+	if !strings.Contains(md, "[2027-01-01T11:00:00Z] (reviewer): Always check nil record.") {
+		t.Fatalf("session.md missing HumanAnnotation:\n%s", md)
+	}
+	if got := strings.Count(md, untrustedSessionStart); got != 4 {
+		t.Fatalf("expected 4 untrusted start delimiters, got %d", got)
+	}
+	if got := strings.Count(md, untrustedSessionEnd); got != 4 {
+		t.Fatalf("expected 4 untrusted end delimiters (with spoof neutralized), got %d", got)
+	}
+	if !strings.Contains(md, "--- end untrusted session data (literal) ---") {
+		t.Fatalf("expected spoofed end delimiter to be neutralized")
+	}
+	if got := strings.Count(md, "...(truncated)"); got != 6 {
+		t.Fatalf("expected all 6 capped fields to be truncated, got %d markers", got)
+	}
+}

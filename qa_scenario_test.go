@@ -217,3 +217,113 @@ func TestCaptureQAArtifactSizeCap(t *testing.T) {
 		t.Fatalf("expected truncated artifact <= 1024 bytes, got %+v", art)
 	}
 }
+
+func TestQAContainerArgsProxyAllowlistAndDriverCheck(t *testing.T) {
+	sc := QAScenario{
+		Name:        "proxy-smoke",
+		Enabled:     true,
+		NetworkMode: "proxy-allowlist",
+		ProxyURL:    "http://127.0.0.1:3128",
+		Allowlist:   []string{"api.example.com"},
+		FixtureCmd:  "echo seed",
+		StartCmd:    "echo serve",
+		TargetURL:   "https://api.example.com/health",
+		Assertions:  []QAAssertion{{Kind: "status", Expected: "200"}},
+	}
+	args, err := qaContainerArgs(sc, "/tmp/repo", "/tmp/qa-art", "qa-proxy")
+	if err != nil {
+		t.Fatalf("qaContainerArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "--network=none") {
+		t.Fatalf("proxy-allowlist must not pass --network=none: %s", joined)
+	}
+	for _, want := range []string{
+		"HTTP_PROXY=http://127.0.0.1:3128",
+		"HTTPS_PROXY=http://127.0.0.1:3128",
+		"QA_NETWORK_ALLOWLIST=api.example.com",
+		"command -v agent-sm-qa-driver",
+		"exit 127",
+		"echo seed",
+		"echo serve",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("proxy-allowlist args missing %q: %s", want, joined)
+		}
+	}
+}
+
+func TestContainerCheckArgsRewritesMountsAndFiltersSecrets(t *testing.T) {
+	args := containerCheckArgs("/host/repo", "agent-sm-pi", "chk-1", "go test ./...",
+		"SM_CHECK_RESULTS=/host/results",
+		"SM_SCRATCH=/host/scratch",
+		"FOO=bar",
+		"GITHUB_TOKEN=secret",
+		"API_KEY=secret",
+		"MY_SECRET=secret",
+	)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-v /host/results:/check-results:rw",
+		"-e SM_CHECK_RESULTS=/check-results",
+		"-v /host/scratch:/scratch:rw",
+		"-e SM_SCRATCH=/scratch",
+		"-e FOO=bar",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("containerCheckArgs missing %q: %s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"SM_CHECK_RESULTS=/host/results", "SM_SCRATCH=/host/scratch", "GITHUB_TOKEN", "API_KEY", "MY_SECRET"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("containerCheckArgs leaked %q: %s", forbidden, joined)
+		}
+	}
+}
+
+func TestFinalizeQAScenarioResultEvaluatesAssertions(t *testing.T) {
+	sc := QAScenario{
+		Name:        "assert-wire",
+		Enabled:     true,
+		NetworkMode: "none",
+		TargetURL:   "http://127.0.0.1:8080/",
+		Assertions: []QAAssertion{
+			{Kind: "status", Expected: "200"},
+			{Kind: "json_field", Target: "ok", Expected: "true"},
+			{Kind: "element_exists", Target: "#ready", Expected: "true"},
+			{Kind: "exit_code", Expected: "0"},
+		},
+	}
+
+	// Passing results.json
+	dirPass := t.TempDir()
+	writeFile(t, filepath.Join(dirPass, "results.json"), `{"status_code":200,"body":"{\"ok\":true}","exit_code":0,"elements":{"#ready":true}}`, 0o600)
+	res, err := finalizeQAScenarioResult(sc, dirPass, []byte("log"), nil, 25)
+	if err != nil || !res.Passed || len(res.Assertions) != 4 {
+		t.Fatalf("expected passing result with 4 assertions, got res=%+v err=%v", res, err)
+	}
+
+	// Failing assertion in results.json even with nil container error
+	dirFail := t.TempDir()
+	writeFile(t, filepath.Join(dirFail, "results.json"), `{"status_code":500,"body":"{\"ok\":false}","exit_code":0,"elements":{}}`, 0o600)
+	resFail, err := finalizeQAScenarioResult(sc, dirFail, []byte("log"), nil, 25)
+	if err != nil || resFail.Passed || len(resFail.Assertions) != 4 {
+		t.Fatalf("expected failing assertions with nil runErr, got res=%+v err=%v", resFail, err)
+	}
+
+	// Missing results.json falls back to output + exit code
+	scFallback := QAScenario{
+		Name:        "fallback",
+		Enabled:     true,
+		NetworkMode: "none",
+		TargetURL:   "http://127.0.0.1:8080/",
+		Assertions: []QAAssertion{
+			{Kind: "exit_code", Expected: "0"},
+			{Kind: "text_contains", Expected: "hello world"},
+		},
+	}
+	resFB, err := finalizeQAScenarioResult(scFallback, t.TempDir(), []byte("hello world\n"), nil, 10)
+	if err != nil || !resFB.Passed || len(resFB.Assertions) != 2 {
+		t.Fatalf("expected fallback assertions to pass, got res=%+v err=%v", resFB, err)
+	}
+}

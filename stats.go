@@ -466,7 +466,8 @@ func report(jsonl []byte, eventsJSONL ...[]byte) string {
 					}
 				}
 			}
-		} else {
+		}
+		if len(latLines) == 0 {
 			for k, agg := range aggregateStatsByStateModel(list) {
 				if agg.N > 0 {
 					latLines = append(latLines, fmt.Sprintf("model=%s p50=%dms p90=%dms total=%dms (n=%d)", k.Model, agg.P50, agg.P90, agg.TotalMs, agg.N))

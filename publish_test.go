@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -61,8 +63,8 @@ func TestCheckLargeDiffWritesReadOnlyArtifact(t *testing.T) {
 	if r.Record.DiffArtifact == "" || r.Record.DiffHash == "" {
 		t.Fatalf("missing diff artifact metadata: %+v", r.Record)
 	}
-	if !strings.Contains(c.Diff, "/scratch/"+r.Record.DiffArtifact) || !strings.Contains(c.Diff, r.Record.DiffHash) {
-		t.Fatalf("c.Diff missing visible path or hash: %s", c.Diff)
+	if !strings.Contains(c.Diff, "/scratch/"+r.Record.DiffArtifact) || strings.Contains(c.Diff, "verify its SHA-256") {
+		t.Fatalf("c.Diff missing visible path or kept redundant SHA-256 verification text: %s", c.Diff)
 	}
 	if err := verifyDiffArtifact(scratch, r.Record.DiffArtifact, r.Record.DiffHash); err != nil {
 		t.Fatalf("verifyDiffArtifact: %v", err)
@@ -232,5 +234,89 @@ esac
 	ev, _ := os.ReadFile(filepath.Join(scratch, "events.jsonl"))
 	if !strings.Contains(string(ev), headSHA) {
 		t.Fatalf("events missing final commit SHA %s:\n%s", headSHA, ev)
+	}
+}
+
+func TestReconcileFollowUpsRetainsFailures(t *testing.T) {
+	binDir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		script := "@echo off\r\nif \"%1\"==\"issue\" if \"%2\"==\"close\" if \"%3\"==\"100\" exit /b 1\r\nexit /b 0\r\n"
+		writeFile(t, filepath.Join(binDir, "gh.cmd"), script, 0o755)
+	} else {
+		script := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"close\" ] && [ \"$3\" = \"100\" ]; then\n  exit 1\nfi\nexit 0\n"
+		writeFile(t, filepath.Join(binDir, "gh"), script, 0o755)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	p := defaultProfile("pi")
+	c := &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 12, Partial: false}
+	r := testRun(t, p, c, "")
+	_ = r.UpdateRecord(func(rec *RunRecord) {
+		rec.FollowUps = []string{
+			"https://github.com/example/repo/issues/99",
+			"https://github.com/example/repo/issues/100",
+		}
+	})
+
+	reconcileFollowUps(r, "12", "abcdef1234567890")
+	if len(r.Record.FollowUps) != 1 || r.Record.FollowUps[0] != "https://github.com/example/repo/issues/100" {
+		t.Fatalf("expected failed follow-up 100 to be retained, got %+v", r.Record.FollowUps)
+	}
+	reconciled, _ := r.Record.Annotations["reconciled_follow_ups"].([]string)
+	if len(reconciled) != 1 || reconciled[0] != "https://github.com/example/repo/issues/99" {
+		t.Fatalf("expected 99 recorded as reconciled, got %#v", r.Record.Annotations["reconciled_follow_ups"])
+	}
+}
+
+func TestFileDiagnosisValidationAndPrivateMode(t *testing.T) {
+	binDir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		script := "@echo off\r\necho https://github.com/example/repo/issues/55\r\n"
+		writeFile(t, filepath.Join(binDir, "gh.cmd"), script, 0o755)
+	} else {
+		script := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"list\" ]; then\n  echo '[]'\n  exit 0\nfi\necho 'https://github.com/example/repo/issues/55'\n"
+		writeFile(t, filepath.Join(binDir, "gh"), script, 0o755)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	p := defaultProfile("pi")
+	repo := t.TempDir()
+
+	invalidCases := []struct {
+		name string
+		data string
+	}{
+		{"bad kind", `{"exit":"errored","kind":"other","title":"t","body":"b"}`},
+		{"empty title", `{"exit":"errored","kind":"bug","title":"  ","body":"b"}`},
+		{"oversized title", `{"exit":"errored","kind":"bug","title":"` + strings.Repeat("a", maxDiagnosisTitleBytes+1) + `","body":"b"}`},
+		{"empty body", `{"exit":"errored","kind":"bug","title":"t","body":""}`},
+		{"oversized body", `{"exit":"errored","kind":"bug","title":"t","body":"` + strings.Repeat("b", maxDiagnosisBodyBytes+1) + `"}`},
+		{"oversized cause", `{"exit":"errored","kind":"bug","title":"t","body":"b","cause":"` + strings.Repeat("c", maxDiagnosisCauseBytes+1) + `"}`},
+		{"oversized fix", `{"exit":"errored","kind":"bug","title":"t","body":"b","fix":"` + strings.Repeat("f", maxDiagnosisFixBytes+1) + `"}`},
+	}
+	for _, tc := range invalidCases {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "diagnosis.json"), tc.data, 0o600)
+		if _, err := fileDiagnosis(context.Background(), p, dir, repo, 5); err == nil {
+			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+
+	// Valid diagnosis without cause/fix succeeds and writes diagnosis.json with private permissions.
+	dir := t.TempDir()
+	diagPath := filepath.Join(dir, "diagnosis.json")
+	writeFile(t, diagPath, `{"exit":"errored","kind":"bug","title":"broken build","body":"details"}`, 0o644)
+	url, err := fileDiagnosis(context.Background(), p, dir, repo, 5)
+	if err != nil || url != "https://github.com/example/repo/issues/55" {
+		t.Fatalf("valid fileDiagnosis = (%q, %v)", url, err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(diagPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != privateFileMode {
+			t.Fatalf("diagnosis.json mode = %v, want %v", fi.Mode().Perm(), privateFileMode)
+		}
 	}
 }

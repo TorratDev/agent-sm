@@ -6,11 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +26,9 @@ const (
 	maxIntakeBodyBytes    = 1 << 20 // 1 MiB
 	maxTranscriptChars    = 32768
 )
+
+// ErrProposalNotFound is returned when confirming an unknown intake proposal ID.
+var ErrProposalNotFound = errors.New("intake proposal not found")
 
 // DraftIssue is an unconfirmed issue proposal produced by intake-only adapters.
 type DraftIssue struct {
@@ -43,6 +49,8 @@ type IntakeProposal struct {
 	Mode           string      `json:"mode"`   // "draft" or "work_plan"
 	Status         string      `json:"status"` // always "pending_confirmation" on capture
 	RequiresHuman  bool        `json:"requires_human_confirmation"`
+	Confirmed      bool        `json:"confirmed,omitempty"`
+	ConfirmedAt    string      `json:"confirmed_at,omitempty"`
 	CreatedAt      string      `json:"created_at"`
 	Draft          *DraftIssue `json:"draft,omitempty"`
 	PendingPlan    *WorkPlan   `json:"pending_plan,omitempty"`
@@ -72,11 +80,12 @@ type intakeJournal struct {
 
 // IntakeStore persists pending intake proposals and deduplicates replays by idempotency key.
 type IntakeStore struct {
-	mu      sync.Mutex
-	dir     string
-	profile Profile
-	linear  TrackerAdapter
-	client  *http.Client
+	mu              sync.Mutex
+	dir             string
+	profile         Profile
+	linear          TrackerAdapter
+	client          *http.Client
+	allowPrivateURL bool
 }
 
 func newIntakeStore(dir string, prof Profile, linear TrackerAdapter, client *http.Client) *IntakeStore {
@@ -118,26 +127,14 @@ func (s *IntakeStore) loadLocked() (intakeJournal, error) {
 }
 
 func (s *IntakeStore) saveLocked(j intakeJournal) error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := os.MkdirAll(s.dir, privateDirMode); err != nil {
 		return err
 	}
 	return writeJSONAtomic(s.journalPath(), j, true)
 }
 
-func (s *IntakeStore) withLock(fn func() error) error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(s.dir, "intake.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := lockFile(f); err != nil {
-		return err
-	}
-	defer unlockFile(f)
-	return fn()
+func (s *IntakeStore) withLock(ctx context.Context, fn func() error) error {
+	return withFileLock(ctx, filepath.Join(s.dir, "intake.lock"), fn)
 }
 
 // List returns all stored intake proposals.
@@ -145,7 +142,7 @@ func (s *IntakeStore) List() ([]IntakeProposal, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []IntakeProposal
-	err := s.withLock(func() error {
+	err := s.withLock(context.Background(), func() error {
 		j, err := s.loadLocked()
 		if err != nil {
 			return err
@@ -161,6 +158,39 @@ func (s *IntakeStore) List() ([]IntakeProposal, error) {
 		return nil
 	})
 	return out, err
+}
+
+// Confirm marks a stored intake proposal as human-confirmed without dispatching execution.
+func (s *IntakeStore) Confirm(ctx context.Context, id string) (IntakeProposal, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return IntakeProposal{}, fmt.Errorf("proposal id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var confirmed IntakeProposal
+	err := s.withLock(ctx, func() error {
+		j, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		p := j.Proposals[id]
+		if p == nil {
+			return fmt.Errorf("%w: %q", ErrProposalNotFound, id)
+		}
+		if !p.Confirmed {
+			p.Confirmed = true
+			p.ConfirmedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := s.saveLocked(j); err != nil {
+				return err
+			}
+		}
+		cp := *p
+		cp.Deduplicated = false
+		confirmed = cp
+		return nil
+	})
+	return confirmed, err
 }
 
 func dedupKey(source, key string) string {
@@ -238,7 +268,7 @@ func (s *IntakeStore) Capture(ctx context.Context, req CaptureRequest) (IntakePr
 	// Fast-path idempotency check before making any external read calls.
 	var existing *IntakeProposal
 	s.mu.Lock()
-	err := s.withLock(func() error {
+	err := s.withLock(ctx, func() error {
 		j, err := s.loadLocked()
 		if err != nil {
 			return err
@@ -268,7 +298,7 @@ func (s *IntakeStore) Capture(ctx context.Context, req CaptureRequest) (IntakePr
 	// Persist under lock, re-checking idempotency key for concurrent replays.
 	var saved IntakeProposal
 	s.mu.Lock()
-	err = s.withLock(func() error {
+	err = s.withLock(ctx, func() error {
 		j, err := s.loadLocked()
 		if err != nil {
 			return err
@@ -409,12 +439,76 @@ func (s *IntakeStore) buildProposal(ctx context.Context, source, idemKey, mode s
 	return prop, nil
 }
 
+func isDisallowedTranscriptIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func validateTranscriptURL(ctx context.Context, rawURL string, allowPrivate bool) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid transcript_url: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return nil, fmt.Errorf("transcript_url must be an http/https URL without credentials")
+	}
+	if !allowPrivate {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); ip != nil {
+			if isDisallowedTranscriptIP(ip) {
+				return nil, fmt.Errorf("transcript_url host %q resolves to disallowed IP address", host)
+			}
+			return u, nil
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve transcript_url host: %w", err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("transcript_url host %q resolved to no addresses", host)
+		}
+		for _, addr := range addrs {
+			if isDisallowedTranscriptIP(addr.IP) {
+				return nil, fmt.Errorf("transcript_url host %q resolves to disallowed IP address", host)
+			}
+		}
+	}
+	return u, nil
+}
+
 func (s *IntakeStore) fetchVoiceTranscript(ctx context.Context, rawURL string) (string, error) {
+	if _, err := validateTranscriptURL(ctx, rawURL, s.allowPrivateURL); err != nil {
+		return "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("invalid transcript_url: %w", err)
 	}
-	resp, err := s.client.Do(req)
+	var client http.Client
+	if s.client != nil {
+		client = *s.client
+	} else {
+		client.Timeout = 30 * time.Second
+	}
+	prevRedirect := client.CheckRedirect
+	client.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if _, err := validateTranscriptURL(nextReq.Context(), nextReq.URL.String(), s.allowPrivateURL); err != nil {
+			return err
+		}
+		if prevRedirect != nil {
+			return prevRedirect(nextReq, via)
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch voice transcript: %w", err)
 	}
@@ -457,6 +551,9 @@ func verifyLinearSignature(secret string, body []byte, sigHeader string) bool {
 		return true
 	}
 	sigHeader = strings.TrimSpace(sigHeader)
+	if sigHeader == "" {
+		return false
+	}
 	sigBytes, err := hex.DecodeString(sigHeader)
 	if err != nil {
 		return false
@@ -553,16 +650,18 @@ func captureRoutes(mux *http.ServeMux, store *IntakeStore, authed func(http.Resp
 				http.Error(w, "invalid/oversized request", http.StatusBadRequest)
 				return
 			}
-			if secret := store.profile.Linear.WebhookSecret; secret != "" {
-				if sig := r.Header.Get("Linear-Signature"); sig != "" && !verifyLinearSignature(secret, b, sig) {
-					http.Error(w, "invalid linear webhook signature", http.StatusForbidden)
-					return
-				}
-			}
 			var req CaptureRequest
 			if err := decodeStrict(b, &req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
+			}
+			if secret := store.profile.Linear.WebhookSecret; secret != "" {
+				source := strings.ToLower(strings.TrimSpace(req.Source))
+				sig := r.Header.Get("Linear-Signature")
+				if (source == "linear" || sig != "") && !verifyLinearSignature(secret, b, sig) {
+					http.Error(w, "invalid linear webhook signature", http.StatusForbidden)
+					return
+				}
 			}
 			if req.IdempotencyKey == "" {
 				req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
@@ -580,5 +679,46 @@ func captureRoutes(mux *http.ServeMux, store *IntakeStore, authed func(http.Resp
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
+	})
+	mux.HandleFunc("/api/capture/confirm", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !authed(w, r) {
+			return
+		}
+		media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || media != "application/json" {
+			http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIntakeBodyBytes))
+		if err != nil {
+			http.Error(w, "invalid/oversized request", http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			ID      string `json:"id"`
+			Confirm bool   `json:"confirm"`
+		}
+		if err := decodeStrict(b, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(req.ID) == "" || !req.Confirm {
+			http.Error(w, "id and confirm=true are required", http.StatusBadRequest)
+			return
+		}
+		prop, err := store.Confirm(r.Context(), req.ID)
+		if err != nil {
+			if errors.Is(err, ErrProposalNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, prop)
 	})
 }

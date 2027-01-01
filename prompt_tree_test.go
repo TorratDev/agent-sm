@@ -135,3 +135,100 @@ func TestPromptManifestHashInEventsAndTranscript(t *testing.T) {
 		t.Fatalf("request.json manifest_hash = %v, want %s", req["manifest_hash"], m.ManifestHash)
 	}
 }
+
+func TestPromptManifestReviewLensesAndReconcileDrift(t *testing.T) {
+	overlayDir := t.TempDir()
+	genericDir := filepath.Join(overlayDir, "generic")
+	if err := os.MkdirAll(genericDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lensFile := filepath.Join(genericDir, "review-lens-security.md")
+	reconcileFile := filepath.Join(genericDir, "reviewer-reconcile.md")
+	if err := os.WriteFile(lensFile, []byte("security lens v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reconcileFile, []byte("reconcile v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	notesDir := t.TempDir()
+	reconcileNote := filepath.Join(notesDir, "reviewer-reconcile.md")
+	if err := os.WriteFile(reconcileNote, []byte("reconcile note v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := defaultProfile("pi")
+	p.PromptsDir = overlayDir
+	p.NotesDir = notesDir
+	p.Review = ReviewPanel{
+		Reviewers: []Reviewer{
+			{Name: "r-corr", Model: piDecisionModel, Lens: "correctness"},
+			{Name: "r-sec", Lens: "security"},
+		},
+		ReconcileModel: piWorkModel,
+	}
+
+	scratch := t.TempDir()
+	r := testRun(t, p, &Ctx{Repo: t.TempDir(), Scratch: scratch, Issue: 10}, "")
+	m, err := ensurePromptManifest(r)
+	if err != nil {
+		t.Fatalf("ensurePromptManifest: %v", err)
+	}
+	if m.PromptTree["review/lens:correctness"] == "" || m.PromptTree["review/lens:security"] == "" {
+		t.Fatalf("manifest missing review lens entries: %+v", m.PromptTree)
+	}
+	if m.Models["review/reviewer:r-corr"] != piDecisionModel || m.Models["review/reviewer:r-sec"] != stepModel(p, steps[Review]) {
+		t.Fatalf("manifest reviewer models mismatch: %+v", m.Models)
+	}
+	if m.PromptTree["reviewer-reconcile"] == "" || m.Models["reviewer-reconcile"] != piWorkModel || m.Schemas["reviewer-reconcile"] != reconcileSchema {
+		t.Fatalf("manifest missing reviewer-reconcile entry: tree=%q model=%q schema=%q",
+			m.PromptTree["reviewer-reconcile"], m.Models["reviewer-reconcile"], m.Schemas["reviewer-reconcile"])
+	}
+
+	// Drift in a review lens overlay fails resume verification.
+	if err := os.WriteFile(lensFile, []byte("security lens v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rLens := testRun(t, p, &Ctx{Repo: r.Ctx.Repo, Scratch: scratch, Issue: 10}, "")
+	if _, err := ensurePromptManifest(rLens); err == nil {
+		t.Fatal("expected manifest mismatch after lens overlay drift")
+	}
+	if err := os.WriteFile(lensFile, []byte("security lens v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift in reviewer-reconcile overlay fails resume verification.
+	if err := os.WriteFile(reconcileFile, []byte("reconcile v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rRec := testRun(t, p, &Ctx{Repo: r.Ctx.Repo, Scratch: scratch, Issue: 10}, "")
+	if _, err := ensurePromptManifest(rRec); err == nil {
+		t.Fatal("expected manifest mismatch after reviewer-reconcile overlay drift")
+	}
+	if err := os.WriteFile(reconcileFile, []byte("reconcile v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift in reviewer-reconcile.md notes fails resume verification.
+	if err := os.WriteFile(reconcileNote, []byte("reconcile note v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rNote := testRun(t, p, &Ctx{Repo: r.Ctx.Repo, Scratch: scratch, Issue: 10}, "")
+	if _, err := ensurePromptManifest(rNote); err == nil {
+		t.Fatal("expected manifest mismatch after reviewer-reconcile note drift")
+	}
+	if err := os.WriteFile(reconcileNote, []byte("reconcile note v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift in reviewer model or reconcile_model fails resume verification.
+	pModel := p
+	pModel.Review.Reviewers = []Reviewer{
+		{Name: "r-corr", Model: piWorkModel, Lens: "correctness"},
+		{Name: "r-sec", Lens: "security"},
+	}
+	rModel := testRun(t, pModel, &Ctx{Repo: r.Ctx.Repo, Scratch: scratch, Issue: 10}, "")
+	if _, err := ensurePromptManifest(rModel); err == nil {
+		t.Fatal("expected manifest mismatch after reviewer model drift")
+	}
+}

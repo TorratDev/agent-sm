@@ -21,6 +21,16 @@ const (
 // over path. A crash therefore leaves either the old complete file or the new complete file, never
 // a truncated one. Parent directories are created private.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicMode(path, data, perm, true)
+}
+
+// writeFileAtomicNoSync writes data atomically via temp file, chmod, close, and rename without
+// fsyncing the file or directory, suitable for high-frequency ephemeral status snapshots.
+func writeFileAtomicNoSync(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicMode(path, data, perm, false)
+}
+
+func writeFileAtomicMode(path string, data []byte, perm os.FileMode, syncDisk bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, privateDirMode); err != nil {
 		return err
@@ -42,9 +52,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		cleanup()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		cleanup()
-		return err
+	if syncDisk {
+		if err := f.Sync(); err != nil {
+			cleanup()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
@@ -54,10 +66,21 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		os.Remove(tmp)
 		return err
 	}
-	return fsyncDir(dir)
+	if syncDisk {
+		return fsyncDir(dir)
+	}
+	return nil
 }
 
 func writeJSONAtomic(path string, value any, indent bool) error {
+	return writeJSONAtomicMode(path, value, indent, true)
+}
+
+func writeJSONAtomicNoSync(path string, value any, indent bool) error {
+	return writeJSONAtomicMode(path, value, indent, false)
+}
+
+func writeJSONAtomicMode(path string, value any, indent, syncDisk bool) error {
 	var b []byte
 	var err error
 	if indent {
@@ -68,7 +91,7 @@ func writeJSONAtomic(path string, value any, indent bool) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(b, '\n'), privateFileMode)
+	return writeFileAtomicMode(path, append(b, '\n'), privateFileMode, syncDisk)
 }
 
 // appendPrivateLine appends one line to a private log file, creating its directory private.

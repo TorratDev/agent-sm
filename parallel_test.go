@@ -41,6 +41,16 @@ func TestUnitWaves(t *testing.T) {
 	if got := unitWaves(diamond); !reflect.DeepEqual(got, [][]int{{0}, {1, 2}, {3}}) {
 		t.Fatalf("diamond waves = %v, want [[0] [1 2] [3]]", got)
 	}
+
+	// Mixed explicit Parallel opt-in keeps non-parallel units in singleton waves.
+	mixed := []Unit{
+		{ID: "a", Title: "A", Points: []string{"p1"}, Parallel: true},
+		{ID: "b", Title: "B", Points: []string{"p2"}, Parallel: false},
+		{ID: "c", Title: "C", Points: []string{"p3"}, Parallel: true},
+	}
+	if got := unitWaves(mixed); !reflect.DeepEqual(got, [][]int{{0, 2}, {1}}) {
+		t.Fatalf("mixed parallel waves = %v, want [[0 2] [1]]", got)
+	}
 }
 
 func TestValidateUnitGraph(t *testing.T) {

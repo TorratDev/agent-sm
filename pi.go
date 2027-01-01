@@ -64,58 +64,6 @@ const (
 	piDecisionModel = "opencode-go/glm-5.3-flash"
 )
 
-// piAgent runs one `pi -p` session inside the sandbox (sandbox.go) and validates its structured
-// result. It returns Ok, or why there is no result: Invalid (missing or off-schema output), Timeout
-// or OverBudget. unreachable reports an Invalid session that died because the provider could not
-// be reached, so a retry may succeed.
-func piAgent(r *Run, state State, prompt string, out any, transcript *agentTranscript) (res Out, unreachable bool) {
-	tree, err := compileRunPrompt(r, PromptInput{State: state, Preamble: prompt})
-	if err != nil {
-		r.Event(map[string]any{"event": "agent-error", "state": r.Step(state).Name, "err": err.Error()})
-		return Invalid, false
-	}
-	return piAgentTree(r, tree, out, transcript)
-}
-
-func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) (res Out, unreachable bool) {
-	step := r.Step(tree.State)
-	spec := agentSpec{
-		State:    tree.State,
-		Name:     step.Name,
-		Role:     step.Role,
-		Model:    stepModel(r.Profile, step),
-		Schema:   tree.Schema,
-		Edit:     step.Edit,
-		LimitUSD: r.Profile.SessionLimit,
-	}
-	if spec.Schema == "" {
-		spec.Schema = step.Schema
-	}
-	ar, unreach := piAgentSpec(r, spec, tree, transcript)
-	if r != nil && r.Budget != nil && r.Ctx != nil {
-		snap := r.Budget.Snapshot()
-		r.Ctx.Cost, r.Ctx.CostUnknown = snap.Spent, snap.Unknown
-	}
-	if ar.Out == Ok {
-		if r != nil && r.Ctx != nil {
-			r.Ctx.rejected = ""
-		}
-		if out != nil && len(ar.Value) > 0 {
-			if err := json.Unmarshal(ar.Value, out); err != nil {
-				if r != nil && r.Ctx != nil {
-					r.Ctx.rejected = err.Error()
-				}
-				return Invalid, false
-			}
-		}
-		return Ok, false
-	}
-	if ar.Out == Invalid && ar.Err != nil && r != nil && r.Ctx != nil {
-		r.Ctx.rejected = ar.Err.Error()
-	}
-	return ar.Out, unreach
-}
-
 func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTranscript) (res agentResult, unreachable bool) {
 	state := spec.State
 	sessionStart := time.Now()
@@ -231,8 +179,6 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 	if transcript != nil {
 		if err := transcript.request(args, state, cancel); err != nil {
 			r.Event(map[string]any{"event": "transcript-error", "worker": spec.Name, "err": err.Error()})
-			res.Out, res.Err = Invalid, err
-			return res, false
 		}
 	}
 	sbCfg := r.effectiveSandbox()
@@ -255,8 +201,12 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 		res.Out, res.Err = Invalid, err
 		return res, false
 	}
+	sbRepo := repo
+	if state == Distill {
+		sbRepo = ""
+	}
 	sbSpan := r.startSubphase("sandbox", spanMeta{Model: model, PromptHash: pHash})
-	cmd, err := sandboxed(ctx, sbCfg, r.Profile, repo, files, spec.Edit, scratchMount, args)
+	cmd, err := sandboxed(ctx, sbCfg, r.Profile, sbRepo, files, spec.Edit, scratchMount, args)
 	sbExtra := map[string]any{"ok": err == nil}
 	if err != nil {
 		sbExtra["err"] = err.Error()
@@ -304,6 +254,10 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 		return res, false
 	}
 
+	visit := 0
+	if state >= 0 && int(state) < len(r.Visits) {
+		visit = r.Visits[state]
+	}
 	st := &Stats{
 		ID:         statsID,
 		Provider:   "pi",
@@ -313,7 +267,7 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 		Lens:       spec.Lens,
 		Round:      rounds,
 		PromptHash: pHash,
-		Visit:      r.Visits[state],
+		Visit:      visit,
 		Repo:       repo,
 		Issue:      issue,
 		State:      step.Name,
@@ -411,10 +365,29 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 	st.DurationMs = int(time.Since(sessionStart).Milliseconds())
 	st.Killed = ctx.Err() != nil && len(result) == 0
 	prog.flush(true)
+	isUnreachable := agentErr != nil && providerUnreachable.MatchString(agentErr.Error())
 	allKnown := !usageUnknown && st.Turns > 0
 	st.UsageUnknown = !allKnown
-	r.Budget.Commit(resv, st.CostUSD, allKnown)
+	if isUnreachable && st.CostUSD == 0 && len(result) == 0 {
+		// Transient unreachable-provider failure must not taint r.Budget and block runAgentTree retries.
+		r.Budget.Commit(resv, 0, true)
+	} else {
+		r.Budget.Commit(resv, st.CostUSD, allKnown)
+	}
 	committed = true
+	if transcript != nil {
+		transcript.sessionID = st.SessionID
+		if st.Model != "" {
+			transcript.model = st.Model
+		}
+		transcript.durationMs = st.DurationMs
+		transcript.inputTokens = st.InputTokens
+		transcript.outputTokens = st.OutputTokens
+		transcript.cacheReadTokens = st.CacheRead
+		transcript.cacheCreationTokens = st.CacheCreation
+		transcript.costUSD = st.CostUSD
+		transcript.usageUnknown = st.UsageUnknown
+	}
 	res.Cost = st.CostUSD
 	res.Unknown = st.UsageUnknown
 	defer func() {
@@ -447,7 +420,7 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 		}
 		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": detail, "stderr": tail(diagnostics.String(), 1500)})
 		res.Out, res.Err = Invalid, fmt.Errorf("%s", detail)
-		return res, agentErr != nil && providerUnreachable.MatchString(agentErr.Error())
+		return res, isUnreachable
 	}
 	result = answerJSON(result)
 	var raw json.RawMessage
@@ -531,14 +504,9 @@ func escapeControlChars(s string) string {
 	return b.String()
 }
 
-// piArgs builds the pi command line. The message is passed as an @file so long prompts never
-// reach argv. Every step gets a shell: the sandbox, not a command list, limits what it reaches,
-// and steps that do not edit see the worktree read-only.
-func piArgs(step Step, model, systemPath, messagePath string) []string {
-	return piArgsFor(agentSpec{Edit: step.Edit, Tools: step.Tools, Model: model}, systemPath, messagePath)
-}
-
 // piArgsFor builds the pi command line from an immutable agentSpec.
+// The message is passed as an @file so long prompts never reach argv. Every step gets a shell:
+// the sandbox, not a command list, limits what it reaches, and steps that do not edit see the worktree read-only.
 func piArgsFor(spec agentSpec, systemPath, messagePath string) []string {
 	tools := spec.Tools
 	if tools == "" {
@@ -557,9 +525,85 @@ func modelOptions() []string {
 	return piModels
 }
 
-// piAuthMu serializes credential checks and OAuth refreshes across concurrent runs: one refresh
-// rotates the shared auth.json token, so overlapping refreshes could burn it.
-var piAuthMu sync.Mutex
+const piAuthCacheTTL = 5 * time.Minute
+
+type piAuthCacheKey struct {
+	piPath          string
+	piModTimeNano   int64
+	piSize          int64
+	authModTimeNano int64
+	model           string
+}
+
+type piAuthCacheEntry struct {
+	ttlUntil     time.Time
+	tokenValidTo time.Time
+	isOAuth      bool
+}
+
+// piAuthMu serializes credential checks, cache access, and OAuth refreshes across concurrent runs:
+// one refresh rotates the shared auth.json token, so overlapping refreshes could burn it.
+var (
+	piAuthMu    sync.Mutex
+	piAuthCache = map[piAuthCacheKey]piAuthCacheEntry{}
+)
+
+func resetPiAuthCache() {
+	piAuthMu.Lock()
+	piAuthCache = map[piAuthCacheKey]piAuthCacheEntry{}
+	piAuthMu.Unlock()
+}
+
+func piAuthFilePath() string {
+	if dir := os.Getenv("PI_CODING_AGENT_DIR"); dir != "" {
+		return filepath.Join(dir, "auth.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".pi", "agent", "auth.json")
+	}
+	return ""
+}
+
+func currentPiAuthCacheKey(model string) piAuthCacheKey {
+	key := piAuthCacheKey{model: model}
+	if p, err := exec.LookPath("pi"); err == nil {
+		key.piPath = p
+		if fi, serr := os.Stat(p); serr == nil {
+			key.piModTimeNano = fi.ModTime().UnixNano()
+			key.piSize = fi.Size()
+		}
+	}
+	if authPath := piAuthFilePath(); authPath != "" {
+		if fi, serr := os.Stat(authPath); serr == nil {
+			key.authModTimeNano = fi.ModTime().UnixNano()
+		}
+	}
+	return key
+}
+
+func parsePiAuthExpiry(raw json.RawMessage) (time.Time, bool) {
+	if len(raw) == 0 {
+		return time.Time{}, false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil && s != "" {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	var n float64
+	if json.Unmarshal(raw, &n) == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n > 0 {
+		if n >= 1e12 {
+			return time.UnixMilli(int64(n)), true
+		}
+		return time.Unix(int64(n), 0), true
+	}
+	return time.Time{}, false
+}
 
 // piAuth checks on the host that model's credentials work, so a dead login fails with the fix
 // named instead of as an empty session. The sandbox mounts auth.json read-only, so pi there cannot
@@ -568,7 +612,24 @@ var piAuthMu sync.Mutex
 func piAuth(ctx context.Context, model string, minutes float64) error {
 	piAuthMu.Lock()
 	defer piAuthMu.Unlock()
-	var r struct{ Status, Provider, AuthType string }
+	expiryMin := int(minutes) + 5
+	if expiryMin < 0 {
+		expiryMin = 0
+	}
+	expiryReq := time.Duration(expiryMin) * time.Minute
+	key := currentPiAuthCacheKey(model)
+	now := time.Now()
+	if key.piPath != "" {
+		if entry, ok := piAuthCache[key]; ok && now.Before(entry.ttlUntil) && (!entry.isOAuth || !now.Add(expiryReq).After(entry.tokenValidTo)) {
+			return nil
+		}
+	}
+	var r struct {
+		Status    string
+		Provider  string
+		AuthType  string
+		ExpiresAt json.RawMessage `json:"expiresAt"`
+	}
 	out, _ := exec.CommandContext(ctx, "pi", "auth", "check", "--model", model, "--json").Output()
 	if json.Unmarshal(out, &r) != nil || r.Status != "ready" {
 		if r.Status == "" {
@@ -577,12 +638,34 @@ func piAuth(ctx context.Context, model string, minutes float64) error {
 		return fmt.Errorf("pi credentials for %s are %s; run `pi auth login %s`", model, r.Status, r.Provider)
 	}
 	if r.AuthType != "oauth" {
+		if key.piPath != "" {
+			piAuthCache[key] = piAuthCacheEntry{ttlUntil: time.Now().Add(piAuthCacheTTL)}
+		}
 		return nil
 	}
 	// Output is discarded: it is the bearer token.
-	expiry := fmt.Sprintf("%dm", int(minutes)+5)
+	expiry := fmt.Sprintf("%dm", expiryMin)
 	if err := exec.CommandContext(ctx, "pi", "auth", "print-bearer-token", "--model", model, "--min-expiry", expiry).Run(); err != nil {
 		return fmt.Errorf("pi could not refresh the %s login for %s: %v; run `pi auth login %s`", r.Provider, model, err, r.Provider)
+	}
+	key = currentPiAuthCacheKey(model)
+	if key.piPath != "" {
+		checkedAt := time.Now()
+		tokenValidTo := checkedAt.Add(expiryReq)
+		ttlUntil := checkedAt.Add(piAuthCacheTTL)
+		if exp, ok := parsePiAuthExpiry(r.ExpiresAt); ok {
+			if exp.After(tokenValidTo) {
+				tokenValidTo = exp
+			}
+			if margin := exp.Sub(checkedAt) - expiryReq; margin > 0 && margin < piAuthCacheTTL {
+				ttlUntil = checkedAt.Add(margin)
+			}
+		}
+		piAuthCache[key] = piAuthCacheEntry{
+			ttlUntil:     ttlUntil,
+			tokenValidTo: tokenValidTo,
+			isOAuth:      true,
+		}
 	}
 	return nil
 }

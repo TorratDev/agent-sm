@@ -286,15 +286,152 @@ func TestRolePromptProbePythonRequiresLegacy(t *testing.T) {
 
 func TestIndexHTMLHardening(t *testing.T) {
 	page := string(indexHTML)
-	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "const TOKEN", "__TOKEN__", "javascript:"} {
+	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "const TOKEN", "__TOKEN__", "javascript:", "STATE?.", "AUTH ?"} {
 		if strings.Contains(page, forbidden) {
 			t.Errorf("index.html still contains %q", forbidden)
 		}
 	}
-	for _, want := range []string{"&#39;", "safeURL", "https:\\/\\/", "esc(b.out)", "esc(e.visit)"} {
+	for _, want := range []string{"&#39;", "safeURL", "https:\\/\\/", "esc(b.out)", "esc(e.visit)", "data-run-id", "distill:", "distilled:", "SSE_HEALTHY", "If-Match", `data-art="prompt"`, `data-art="replay"`, `data-art="session"`} {
 		if !strings.Contains(page, want) {
-			t.Errorf("index.html missing hardening %q", want)
+			t.Errorf("index.html missing hardening/feature %q", want)
 		}
+	}
+}
+
+func TestServeRemoteTLSHostAndOriginPolicy(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/graph", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	auth := serveAuth{token: "tok", session: "sess"}
+	do := func(h http.Handler, host, origin string) int {
+		req := httptest.NewRequest(http.MethodGet, "https://example.invalid/api/graph", nil)
+		req.RemoteAddr = "203.0.113.5:5555"
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		req.Header.Set(apiTokenHeader, "tok")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	// Explicit non-loopback bind host + TLS.
+	t.Setenv("SM_SERVE_ALLOWED_HOSTS", "")
+	h := serveHandler(mux, "192.168.1.20:8443", true, auth.valid)
+	if code := do(h, "192.168.1.20:8443", "https://192.168.1.20:8443"); code != http.StatusOK {
+		t.Errorf("explicit bind TLS host rejected: %d", code)
+	}
+	if code := do(h, "evil.test:8443", ""); code != http.StatusForbidden {
+		t.Errorf("foreign host accepted on explicit bind: %d", code)
+	}
+
+	// SM_SERVE_ALLOWED_HOSTS with and without explicit port.
+	t.Setenv("SM_SERVE_ALLOWED_HOSTS", "sm.example.com, 10.0.0.2:9443")
+	h = serveHandler(mux, "0.0.0.0:8443", true, auth.valid)
+	if code := do(h, "sm.example.com:8443", "https://sm.example.com:8443"); code != http.StatusOK {
+		t.Errorf("allowed host without port rejected: %d", code)
+	}
+	if code := do(h, "10.0.0.2:9443", "https://10.0.0.2:9443"); code != http.StatusOK {
+		t.Errorf("allowed host with port rejected: %d", code)
+	}
+	if code := do(h, "other.example.com:8443", ""); code != http.StatusForbidden {
+		t.Errorf("unlisted host accepted with SM_SERVE_ALLOWED_HOSTS: %d", code)
+	}
+
+	// Wildcard bind + TLS + no SM_SERVE_ALLOWED_HOSTS enforces listen port and same-origin.
+	t.Setenv("SM_SERVE_ALLOWED_HOSTS", "")
+	h = serveHandler(mux, "0.0.0.0:8443", true, auth.valid)
+	if code := do(h, "remote.local:8443", "https://remote.local:8443"); code != http.StatusOK {
+		t.Errorf("wildcard TLS matching port & same-origin rejected: %d", code)
+	}
+	if code := do(h, "remote.local:8443", "https://other.local:8443"); code != http.StatusForbidden {
+		t.Errorf("wildcard TLS cross-origin accepted: %d", code)
+	}
+	if code := do(h, "remote.local:8443", "http://remote.local:8443"); code != http.StatusForbidden {
+		t.Errorf("wildcard TLS http origin accepted: %d", code)
+	}
+	if code := do(h, "remote.local:9999", ""); code != http.StatusForbidden {
+		t.Errorf("wildcard TLS wrong port accepted: %d", code)
+	}
+}
+
+func TestAutoProfileFieldGuideEnv(t *testing.T) {
+	dir := t.TempDir()
+	fg := t.TempDir()
+	t.Setenv("SM_FIELD_GUIDE_DIR", fg)
+	p, err := autoProfile(dir)
+	if err != nil {
+		t.Fatalf("autoProfile failed: %v", err)
+	}
+	if p.FieldGuideDir != fg {
+		t.Fatalf("autoProfile FieldGuideDir = %q, want %q", p.FieldGuideDir, fg)
+	}
+	t.Setenv("SM_FIELD_GUIDE_DIR", "   ")
+	if _, err := autoProfile(dir); err == nil {
+		t.Fatal("expected error for blank SM_FIELD_GUIDE_DIR")
+	}
+}
+
+func TestReadRunValidatesDiagnosisAndMtime(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(`{"exit":"gave-up","t":"2026-01-01T00:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid kind rejected.
+	if err := os.WriteFile(filepath.Join(dir, "diagnosis.json"), []byte(`{"kind":"other","title":"bad"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rs, ok := readRun(dir, time.Now()); !ok || rs.Diagnosis != nil {
+		t.Fatalf("invalid kind diagnosis accepted: %+v", rs.Diagnosis)
+	}
+	// Oversized title rejected.
+	bigTitle := strings.Repeat("a", maxDiagnosisTitleBytes+1)
+	b, _ := json.Marshal(Diagnosis{Kind: "bug", Title: bigTitle})
+	if err := os.WriteFile(filepath.Join(dir, "diagnosis.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rs, ok := readRun(dir, time.Now()); !ok || rs.Diagnosis != nil {
+		t.Fatalf("oversized title diagnosis accepted: %+v", rs.Diagnosis)
+	}
+	// Valid diagnosis accepted and reflected in runDirMtime.
+	validBytes, _ := json.Marshal(Diagnosis{Kind: "bug", Title: "Nil pointer", Cause: "missing check", Fix: "guard nil", Body: "details"})
+	diagPath := filepath.Join(dir, "diagnosis.json")
+	if err := os.WriteFile(diagPath, validBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(diagPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if mt := runDirMtime(dir); mt != future.UnixNano() {
+		t.Fatalf("runDirMtime ignored diagnosis.json: got %d want %d", mt, future.UnixNano())
+	}
+	if rs, ok := readRun(dir, time.Now()); !ok || rs.Diagnosis == nil || rs.Diagnosis.Title != "Nil pointer" {
+		t.Fatalf("valid diagnosis missing: %+v", rs.Diagnosis)
+	}
+}
+
+func TestStatePayloadIncludesFilteredStats(t *testing.T) {
+	root := t.TempDir()
+	statsPath := filepath.Join(root, "stats.jsonl")
+	id := RunID{Repo: "/work/repo-s", Issue: 12, Attempt: 1}
+	other := RunID{Repo: "/work/repo-s", Issue: 12, Attempt: 2}
+	lines := strings.Join([]string{
+		`{"run_id":"` + id.String() + `","repo":"/work/repo-s","issue":12,"state":"plan","cost_usd":0.1}`,
+		`{"run_id":"` + other.String() + `","repo":"/work/repo-s","issue":12,"state":"execute","cost_usd":0.9}`,
+		`{"repo":"/work/repo-s","issue":12,"state":"review","cost_usd":0.2}`,
+		`{"repo":"/work/repo-other","issue":12,"state":"review","cost_usd":0.3}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(statsPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := statePayloadWithStats("12", root, "", id.String(), statsPath, id.Repo, id.Issue)
+	got, ok := payload["stats"].([]Stats)
+	if !ok {
+		t.Fatalf("stats missing or wrong type: %#v", payload["stats"])
+	}
+	if len(got) != 2 || got[0].State != "plan" || got[1].State != "review" {
+		t.Fatalf("unexpected filtered stats: %+v", got)
 	}
 }
 
@@ -379,6 +516,15 @@ func TestAPILookupByRunID(t *testing.T) {
 	}
 	if _, _, err := lookupRun(root, RunQuery{RunID: idB.String()}); err != nil {
 		t.Fatalf("dismissing idA affected idB: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		archEntries, err := os.ReadDir(filepath.Join(root, "archive"))
+		if err != nil || len(archEntries) == 0 {
+			t.Fatalf("archive dir missing: %v", err)
+		}
+		if fi, err := os.Stat(filepath.Join(root, "archive", archEntries[0].Name())); err != nil || fi.Mode().Perm() != privateDirMode {
+			t.Fatalf("archive dir mode = %v, err=%v; want %o", fi, err, privateDirMode)
+		}
 	}
 }
 

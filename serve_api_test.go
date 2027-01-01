@@ -44,7 +44,7 @@ func setupTestRunDir(t *testing.T, root string, id RunID, events []string, exit 
 
 func TestAPIGraphV1Shape(t *testing.T) {
 	mux := http.NewServeMux()
-	registerRunAPI(mux, t.TempDir(), nil, nil, func(*http.Request) bool { return true })
+	registerRunAPI(mux, t.TempDir(), nil, Profile{}, nil, nil, func(*http.Request) bool { return true })
 
 	for _, path := range []string{"/api/graph", "/api/v1/graph"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -96,7 +96,7 @@ func TestRunsV1ListPaginationAndCache(t *testing.T) {
 
 	cache := newRunsCache()
 	mux := http.NewServeMux()
-	registerRunAPI(mux, root, cache, nil, func(*http.Request) bool { return true })
+	registerRunAPI(mux, root, cache, Profile{}, nil, nil, func(*http.Request) bool { return true })
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs?limit=2", nil)
 	rec := httptest.NewRecorder()
@@ -118,6 +118,9 @@ func TestRunsV1ListPaginationAndCache(t *testing.T) {
 	}
 	if cache.misses != 3 || cache.hits != 0 {
 		t.Fatalf("expected 3 misses, 0 hits; got misses=%d hits=%d", cache.misses, cache.hits)
+	}
+	if len(cache.dirCache) != 3 {
+		t.Fatalf("expected 3 dirCache entries, got %d", len(cache.dirCache))
 	}
 
 	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/runs?limit=2&cursor="+page1.NextCursor, nil)
@@ -143,16 +146,56 @@ func TestRunsV1ListPaginationAndCache(t *testing.T) {
 
 func TestRunV1DetailAndArtifacts(t *testing.T) {
 	root := t.TempDir()
+	statsPath := filepath.Join(root, "stats.jsonl")
+	t.Setenv("SM_STATS", statsPath)
+	fgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fgDir, "init.md"), []byte("# Field guide init\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prof := defaultProfile("pi")
+	prof.FieldGuideDir = fgDir
+
 	id := RunID{Repo: "/work/repo-art", Issue: 42, Attempt: 0}
-	dir := setupTestRunDir(t, root, id, []string{
+	dir := setupTestRunDir(t, root, id, nil, "")
+	if err := os.WriteFile(statsPath, []byte(`{"run_id":"`+id.String()+`","repo":"/work/repo-art","issue":42,"state":"plan","duration_ms":250,"cost_usd":0.15}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := testRun(t, prof, &Ctx{Repo: "/work/repo-art", Scratch: dir, Issue: 42}, statsPath)
+	r.ID = id
+	r.scratchDir = dir
+	if _, err := ensurePromptManifest(r); err != nil {
+		t.Fatal(err)
+	}
+	evData := strings.Join([]string{
 		`{"t":"2026-01-01T00:00:00Z","state":"prepare","out":"ok"}`,
-	}, "ready")
+		`{"event":"span_end","kind":"state","phase":"plan","duration_ms":250,"ok":true}`,
+		`{"t":"2026-01-01T00:01:00Z","state":"plan","out":"direct"}`,
+		`{"t":"2026-01-01T00:05:00Z","exit":"ready","cost_usd":0.42}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(evData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	diffContent := "diff --git a/real.go b/real.go\n+real artifact diff\n"
+	relDiff, diffHash, err := writeDiffArtifact(dir, "abc123def456", diffContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recObj, err := LoadRunRecord(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recObj.DiffArtifact = relDiff
+	recObj.DiffHash = diffHash
+	if err := SaveRunRecord(dir, recObj); err != nil {
+		t.Fatal(err)
+	}
 
 	ctxObj := Ctx{
 		Repo:      "/secret/local/path/repo-art",
 		Issue:     42,
 		Title:     "Fix widget",
-		Diff:      "diff --git a/x b/x\n+ok\n",
+		Diff:      "placeholder-not-real-diff",
 		Scratch:   dir,
 		Ghidra:    "/secret/ghidra/proj",
 		CheckFail: "secret raw failure",
@@ -163,6 +206,20 @@ func TestRunV1DetailAndArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "run.log"), []byte("line1\nline2\nline3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "session.md"), []byte("# Session summary\nAll good.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	propDir := filepath.Join(dir, "field-guide-proposals")
+	if err := os.MkdirAll(propDir, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	propJSON := `{"status":"proposals","summary":"add rule","proposals":[{"id":"p1","target":"rules/test.md","action":"add","rationale":"observed once","evidence":["file:session.md"],"proposed_text":"always test edge cases"}]}`
+	if err := os.WriteFile(filepath.Join(propDir, "prop1.json"), []byte(propJSON), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(propDir, "prop1.md"), []byte("# Proposal\n"), privateFileMode); err != nil {
 		t.Fatal(err)
 	}
 	tDir := filepath.Join(dir, "transcripts", "pi-plan-123")
@@ -180,25 +237,92 @@ func TestRunV1DetailAndArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	authed := true
 	mux := http.NewServeMux()
-	registerRunAPI(mux, root, nil, nil, func(*http.Request) bool { return true })
+	registerRunAPI(mux, root, nil, prof, nil, nil, func(*http.Request) bool { return authed })
 	base := "/api/v1/runs/" + id.String()
 
-	// Detail
+	// Detail including nodes summary and new artifact flags
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("detail status = %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), `"has_diff":true`) || !strings.Contains(rec.Body.String(), `"has_transcript":true`) {
-		t.Fatalf("unexpected detail body: %s", rec.Body.String())
+	bodyStr := rec.Body.String()
+	for _, want := range []string{`"has_diff":true`, `"has_transcript":true`, `"has_session":true`, `"has_proposals":true`, `"pi-plan-123"`} {
+		if !strings.Contains(bodyStr, want) {
+			t.Fatalf("detail body missing %s: %s", want, bodyStr)
+		}
+	}
+	var detailDoc struct {
+		Nodes map[string]nodeSummary `json:"nodes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detailDoc); err != nil {
+		t.Fatal(err)
+	}
+	planNode, ok := detailDoc.Nodes["plan"]
+	if !ok || planNode.Visits != 1 || planNode.LastOutcome != "direct" || planNode.PromptTreeHash == "" || planNode.DurationMs != 250 || planNode.CostUSD != 0.15 {
+		t.Fatalf("unexpected plan node summary: %+v (ok=%v)", planNode, ok)
 	}
 
-	// Diff
+	// Diff reads verified artifact instead of ctx.Diff placeholder
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/diff", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "diff --git") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "real artifact diff") || strings.Contains(rec.Body.String(), "placeholder-not-real-diff") {
 		t.Fatalf("unexpected diff response (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Session endpoint
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/session", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Session summary") {
+		t.Fatalf("unexpected session response (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Proposals list
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/proposals", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "prop1.json") || !strings.Contains(rec.Body.String(), "prop1.md") {
+		t.Fatalf("unexpected proposals list (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Proposals apply: unauthenticated -> 403, missing confirm -> 400, valid -> 200 and writes file
+	authed = false
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, base+"/proposals/prop1.json/apply", strings.NewReader(`{"confirm":true}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthed proposal apply = %d, want 403", rec.Code)
+	}
+	authed = true
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, base+"/proposals/prop1.json/apply", strings.NewReader(`{"confirm":false}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed proposal apply = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, base+"/proposals/..%2Fevil.json/apply", strings.NewReader(`{"confirm":true}`)))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("traversal proposal apply should fail, got 200")
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, base+"/proposals/prop1.json/apply", strings.NewReader(`{"confirm":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"applied":true`) {
+		t.Fatalf("valid proposal apply = %d: %s", rec.Code, rec.Body.String())
+	}
+	if applied, err := os.ReadFile(filepath.Join(fgDir, "rules", "test.md")); err != nil || !strings.Contains(string(applied), "always test edge cases") {
+		t.Fatalf("applied field guide file mismatch: err=%v content=%q", err, string(applied))
+	}
+
+	// Tampered diff artifact fails integrity verification
+	artPath := filepath.Join(dir, filepath.FromSlash(relDiff))
+	_ = os.Chmod(artPath, privateFileMode)
+	if err := os.WriteFile(artPath, []byte("tampered"), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/diff", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("tampered diff status = %d, want 409", rec.Code)
 	}
 
 	// Log tail
@@ -254,13 +378,13 @@ func TestRunV1DetailAndArtifacts(t *testing.T) {
 func TestRunV1EventsAfterAndSSE(t *testing.T) {
 	root := t.TempDir()
 	id := RunID{Repo: "/work/repo-ev", Issue: 7, Attempt: 0}
-	setupTestRunDir(t, root, id, []string{
+	dir := setupTestRunDir(t, root, id, []string{
 		`{"t":"2026-01-01T00:00:00Z","state":"prepare","out":"ok"}`,
 		`{"t":"2026-01-01T00:01:00Z","state":"plan","out":"direct"}`,
 	}, "ready")
 
 	mux := http.NewServeMux()
-	registerRunAPI(mux, root, nil, nil, func(*http.Request) bool { return true })
+	registerRunAPI(mux, root, nil, Profile{}, nil, nil, func(*http.Request) bool { return true })
 	base := "/api/v1/runs/" + id.String()
 
 	rec := httptest.NewRecorder()
@@ -278,6 +402,42 @@ func TestRunV1EventsAfterAndSSE(t *testing.T) {
 	}
 	if len(evResp.Events) != 2 || evResp.Next != 3 || !evResp.End {
 		t.Fatalf("unexpected events response: %+v", evResp)
+	}
+
+	// Honor Last-Event-ID header when after query param is omitted.
+	reqLast := httptest.NewRequest(http.MethodGet, base+"/events", nil)
+	reqLast.Header.Set("Last-Event-ID", "2")
+	recLast := httptest.NewRecorder()
+	mux.ServeHTTP(recLast, reqLast)
+	if recLast.Code != http.StatusOK {
+		t.Fatalf("Last-Event-ID events status = %d", recLast.Code)
+	}
+	var lastResp struct {
+		Events []json.RawMessage `json:"events"`
+		Next   int               `json:"next"`
+	}
+	if err := json.Unmarshal(recLast.Body.Bytes(), &lastResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(lastResp.Events) != 1 || lastResp.Next != 3 {
+		t.Fatalf("expected 1 event after Last-Event-ID=2, got %+v", lastResp)
+	}
+
+	// Verify byte-offset reader ignores partial trailing line and resets on truncation.
+	tailFile := filepath.Join(dir, "tail-test.jsonl")
+	if err := os.WriteFile(tailFile, []byte(`{"state":"prepare","out":"ok"}`+"\n"+`{"state":"plan"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evs, off, cur, _, _ := readEventsFromOffset(tailFile, 0, 0)
+	if len(evs) != 1 || cur != 1 || off != int64(len(`{"state":"prepare","out":"ok"}`+"\n")) {
+		t.Fatalf("partial line mishandled: len=%d cur=%d off=%d", len(evs), cur, off)
+	}
+	if err := os.WriteFile(tailFile, []byte(`{"exit":"ready"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evs, off, cur, exitSt, changed := readEventsFromOffset(tailFile, off, cur)
+	if len(evs) != 1 || cur != 1 || exitSt != "ready" || !changed || off <= 0 {
+		t.Fatalf("truncation reset mishandled: len=%d cur=%d exit=%q changed=%v off=%d", len(evs), cur, exitSt, changed, off)
 	}
 
 	srv := httptest.NewServer(mux)
@@ -325,7 +485,7 @@ func TestRunV1CancelAuthAndMethod(t *testing.T) {
 
 	mux := http.NewServeMux()
 	authed := false
-	registerRunAPI(mux, root, nil, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return authed })
+	registerRunAPI(mux, root, nil, Profile{}, nil, func(string) (*Runner, error) { return runner, nil }, func(*http.Request) bool { return authed })
 	cancelURL := "/api/v1/runs/" + id1.String() + "/cancel"
 
 	// Unauthenticated POST -> 403
