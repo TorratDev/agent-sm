@@ -413,41 +413,92 @@ func (m *manager) syncOne(ctx context.Context, item *ManagedItem) error {
 }
 
 func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
-	return m.locked(ctx, func() error {
-		if err := m.ownership(ctx); err != nil {
+	store := m.ensureStore()
+	lease, err := store.AcquireLease(ctx, "reconcile", m.effectiveHostID(), 5*time.Minute)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = store.ReleaseLease(context.Background(), lease)
+	}()
+
+	// Phase 1: check workflow ownership without holding the global file lock.
+	if err := m.ownership(ctx); err != nil {
+		if saveErr := m.lockedFenced(ctx, lease.FencingToken, func() error {
 			m.state.Error = err.Error()
-			if saveErr := m.save(); saveErr != nil {
-				return saveErr
-			}
-			return err
+			return m.save()
+		}); saveErr != nil {
+			return saveErr
 		}
-		var failures []string
-		for _, item := range m.state.Items {
+		return err
+	}
+
+	// Phase 2: snapshot candidate items under a short fenced lock.
+	type reconcileTarget struct {
+		key  string
+		item ManagedItem
+	}
+	var targets []reconcileTarget
+	if err := m.lockedFenced(ctx, lease.FencingToken, func() error {
+		now := time.Now()
+		for key, item := range m.state.Items {
 			if only > 0 && item.Number != only {
 				continue
 			}
-			if !force && (item.Delivered || time.Now().Before(item.Next)) {
+			if !force && (item.Delivered || now.Before(item.Next)) {
 				continue
 			}
-			err := m.syncOne(ctx, item)
-			if err != nil {
-				item.Status, item.Error = "pending/conflict", err.Error()
-				item.Attempts++
-				delay := time.Minute * time.Duration(1<<min(item.Attempts, 8))
-				var limit retryError
-				if errors.As(err, &limit) {
-					delay = max(delay, limit.after)
-				}
-				item.Next = time.Now().Add(delay)
-				failures = append(failures, fmt.Sprintf("#%d: %v", item.Number, err))
-			} else {
-				item.Status, item.Error, item.Attempts = "aligned", "", 0
-				item.Next = time.Now().Add(time.Minute)
-			}
-			if err := m.save(); err != nil {
-				return err
-			}
+			targets = append(targets, reconcileTarget{key: key, item: *item})
 		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Phase 3: perform network sync per item without holding the global file lock,
+	// then commit each item's state under a short fenced lock.
+	var failures []string
+	for _, target := range targets {
+		itemCopy := target.item
+		syncErr := m.syncOne(ctx, &itemCopy)
+		if syncErr != nil {
+			itemCopy.Status, itemCopy.Error = "pending/conflict", syncErr.Error()
+			itemCopy.Attempts++
+			delay := time.Minute * time.Duration(1<<min(itemCopy.Attempts, 8))
+			var limit retryError
+			if errors.As(syncErr, &limit) {
+				delay = max(delay, limit.after)
+			}
+			itemCopy.Next = time.Now().Add(delay)
+			failures = append(failures, fmt.Sprintf("#%d: %v", itemCopy.Number, syncErr))
+		} else {
+			itemCopy.Status, itemCopy.Error, itemCopy.Attempts = "aligned", "", 0
+			itemCopy.Next = time.Now().Add(time.Minute)
+		}
+
+		if commitErr := m.lockedFenced(ctx, lease.FencingToken, func() error {
+			m.state.Items[target.key] = &itemCopy
+			if payload, merr := json.Marshal(itemCopy); merr == nil {
+				m.opSeq++
+				if aerr := store.AppendOp(ctx, ManagementLogEntry{
+					Seq:          m.opSeq,
+					FencingToken: lease.FencingToken,
+					Kind:         "item-update",
+					ItemKey:      target.key,
+					Payload:      payload,
+				}); aerr != nil {
+					return aerr
+				}
+			}
+			return m.save()
+		}); commitErr != nil {
+			return commitErr
+		}
+	}
+
+	// Phase 4: summarize pending errors under a short fenced lock.
+	var finalErrMsg string
+	if err := m.lockedFenced(ctx, lease.FencingToken, func() error {
 		var pending []string
 		for _, item := range m.state.Items {
 			if item.Error != "" {
@@ -464,14 +515,18 @@ func (m *manager) reconcile(ctx context.Context, only int, force bool) error {
 			}
 		}
 		m.state.Error = strings.Join(pending, "; ")
-		if err := m.save(); err != nil {
-			return err
-		}
+		finalErrMsg = m.state.Error
 		if len(failures) > 0 || (only == 0 && len(pending) > 0) {
-			return fmt.Errorf("%s", m.state.Error)
+			return m.save()
 		}
-		return nil
-	})
+		return m.save()
+	}); err != nil {
+		return err
+	}
+	if len(failures) > 0 || (only == 0 && finalErrMsg != "") {
+		return fmt.Errorf("%s", finalErrMsg)
+	}
+	return nil
 }
 
 func (m *manager) watch(ctx context.Context) {

@@ -1085,8 +1085,12 @@ func checkList(r *Run, checks, reports []string) bool {
 		return false
 	}
 	c.CheckOut, c.CheckFail = "", ""
+	runCmd := checkCommand
+	if r.Profile.ContainerChecks {
+		runCmd = containerCheckCommand
+	}
 	for _, cmd := range checks {
-		out, err := checkCommand(r, c.Repo, cmd, "SM_CHECK_RESULTS="+resultDir, "SM_SCRATCH="+c.Scratch)
+		out, err := runCmd(r, c.Repo, cmd, "SM_CHECK_RESULTS="+resultDir, "SM_SCRATCH="+c.Scratch)
 		if err != nil {
 			c.CheckFail = "check failed: " + cmd + "\n" + out
 			c.Feedback = "check failed: " + cmd + "\n" + tail(out, 4000)
@@ -1101,6 +1105,17 @@ func checkList(r *Run, checks, reports []string) bool {
 	if err := verifyTestReports(resultDir, reports); err != nil {
 		c.Feedback = err.Error()
 		return false
+	}
+	if len(r.Profile.QAScenarios) > 0 {
+		qaResults, qaOK := runQAScenarios(r.Root, r.Profile, c.Repo, c.Scratch, nil)
+		if evidence := FormatQAEvidenceForReview(qaResults); evidence != "" {
+			c.CheckOut += evidence
+			if !qaOK {
+				c.CheckFail = evidence
+				c.Feedback = "qa scenario failed\n" + tail(evidence, 4000)
+				return false
+			}
+		}
 	}
 	return true
 }

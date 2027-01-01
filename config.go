@@ -100,11 +100,13 @@ type Profile struct {
 	Base           string              `json:"base"`
 	Jira           JiraConfig          `json:"jira,omitempty"`
 	Linear         LinearConfig        `json:"linear,omitempty"`
-	Management     ManagementConfig    `json:"management,omitempty"`
-	Review         ReviewPanel         `json:"review,omitempty"`
-	Decision       DecisionPolicy      `json:"decision,omitempty"`
-	Transcripts    bool                `json:"transcripts"`
-	Concurrency    int                 `json:"concurrency,omitempty"` // queued issues `serve` runs at once; 0 or 1 is one at a time
+	Management      ManagementConfig    `json:"management,omitempty"`
+	Review          ReviewPanel         `json:"review,omitempty"`
+	Decision        DecisionPolicy      `json:"decision,omitempty"`
+	QAScenarios     []QAScenario        `json:"qa_scenarios,omitempty"`
+	ContainerChecks bool                `json:"container_checks,omitempty"`
+	Transcripts     bool                `json:"transcripts"`
+	Concurrency     int                 `json:"concurrency,omitempty"` // queued issues `serve` runs at once; 0 or 1 is one at a time
 }
 
 var settings = defaultProfile("pi")
@@ -433,6 +435,11 @@ func (p Profile) validateFor(managementOnly bool) error {
 	}
 	if err := p.Linear.validate(); err != nil {
 		return err
+	}
+	for _, sc := range p.QAScenarios {
+		if err := sc.Validate(); err != nil {
+			return err
+		}
 	}
 	return p.Management.validate(p.Jira)
 }
