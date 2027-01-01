@@ -69,12 +69,15 @@ const (
 // be reached, so a retry may succeed.
 func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTranscript) (res Out, unreachable bool) {
 	step := steps[state]
+	if runCtx.Err() != nil {
+		return Cancelled, false
+	}
 	limit := settings.SessionLimit
 	if c.RunBudget > 0 {
-		limit = min(limit, c.RunBudget-c.Cost)
-		if c.CostUnknown > 0 {
+		if budgetExhausted(c) { // reject before spawning: no budget left means no session at all
 			return OverBudget, false
 		}
+		limit = min(limit, c.RunBudget-c.Cost)
 	}
 	ctx, cancel := context.WithTimeout(runCtx, time.Duration(settings.TimeoutMinutes*float64(time.Minute)))
 	defer cancel()
@@ -139,7 +142,7 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 	}
 
 	st := &Stats{Provider: "pi", Repo: c.Repo, Issue: c.Issue, State: state.String(), Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
-	if state == Investigate && len(c.Units) > 0 {
+	if state == Investigate && c.UnitIdx >= 0 && c.UnitIdx < len(c.Units) {
 		st.Unit = c.Units[c.UnitIdx].ID
 	}
 	start := time.Now()
@@ -236,6 +239,9 @@ func piAgent(c *Ctx, state State, prompt string, out any, transcript *agentTrans
 		writeStats(st)
 		logEvent(map[string]any{"event": "agent", "stats": st})
 	}()
+	if runCtx.Err() != nil { // SIGINT/SIGTERM, not an invalid answer or a timeout
+		return Cancelled, false
+	}
 	if st.CostUSD >= limit {
 		return OverBudget, false
 	}
