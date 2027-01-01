@@ -1094,6 +1094,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler(defaultRepo, baseProfile.Provider, sessionToken, tlsEnabled))
 	registerRunAPI(mux, root, newRunsCache(), runnerFor, auth.valid)
+	registerPromptAPI(mux, root, baseProfile, auth.valid)
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		scratch, iss := os.Getenv("SM_SCRATCH"), issue
 		events := os.Getenv("SM_EVENTS")

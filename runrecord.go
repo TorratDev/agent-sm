@@ -26,6 +26,7 @@ type HumanAnnotation struct {
 type RunRecord struct {
 	SchemaVersion     int               `json:"schema_version"`
 	RunID             string            `json:"run_id"`
+	ReplayOf          string            `json:"replay_of,omitempty"`
 	Attempt           int               `json:"attempt"`
 	Repo              string            `json:"repo"`
 	Issue             int               `json:"issue,omitempty"`

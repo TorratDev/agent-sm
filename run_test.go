@@ -344,7 +344,7 @@ func TestRoundsPersistentVisitsInvocationScoped(t *testing.T) {
 	if r.Rounds != maxExecute {
 		t.Fatalf("first run Rounds = %d, want %d", r.Rounds, maxExecute)
 	}
-	// Resume in a new Run: Visits must reset, Rounds must carry over.
+	// Resume in a new Run: both Visits and Rounds are restored by default.
 	r2 := testRun(t, defaultProfile("pi"), &Ctx{Repo: dir, Scratch: dir, Issue: 7}, "")
 	r2.Steps = fake(t, map[State]func(*Run) Out{
 		Execute: func(*Run) Out { return Ok },
@@ -356,8 +356,8 @@ func TestRoundsPersistentVisitsInvocationScoped(t *testing.T) {
 	if err != nil || s != Execute {
 		t.Fatalf("resume = %v, %v", s, err)
 	}
-	if r2.Visits[Execute] != 0 || r2.Rounds != maxExecute {
-		t.Fatalf("after resume: Visits[Execute]=%d Rounds=%d", r2.Visits[Execute], r2.Rounds)
+	if r2.Visits[Execute] != maxExecute || r2.Rounds != maxExecute {
+		t.Fatalf("after resume: Visits[Execute]=%d Rounds=%d, want %d/%d", r2.Visits[Execute], r2.Rounds, maxExecute, maxExecute)
 	}
 	if exit := run(r2, s); exit != Ready {
 		t.Fatalf("resumed run exit = %v, want ready", exit)
