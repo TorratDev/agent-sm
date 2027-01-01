@@ -1036,6 +1036,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 	runners := map[string]*Runner{}
 	var runnersMu sync.Mutex
 	slots := newSlots(baseProfile.Concurrency) // jobs running at once, across all repositories
+	unitSlots.resize(baseProfile.Concurrency)
 	runnerFor := func(path string) (*Runner, error) {
 		if path == "" {
 			path = defaultRepo
@@ -1264,6 +1265,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		}
 		if req.Concurrency > 0 && run.slots != nil { // the page's choice applies to the whole server
 			run.slots.resize(req.Concurrency)
+			unitSlots.resize(req.Concurrency)
 		}
 		run.Enqueue(jobs)
 		snap := queueSnapshot(run, profile)

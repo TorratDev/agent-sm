@@ -20,6 +20,8 @@ type agentSpec struct {
 	Tools    string  // optional explicit --tools override (e.g. Distill)
 	LimitUSD float64 // requested per-session cap; 0 => Profile.SessionLimit
 	Parallel bool    // true when running under runParallel (writes status/<worker>.json)
+	UnitID   string  // optional unit id for parallel Investigate sessions
+	Slots    *slots  // optional concurrency semaphore shared across callers
 }
 
 // agentResult is the isolated outcome of one worker execution.
@@ -193,6 +195,10 @@ func runParallel(r *Run, items []agentWorkItem, limit int) []agentWorkResult {
 				spec.Name = it.ID
 			}
 			spec.Parallel = true
+			if spec.Slots != nil {
+				spec.Slots.acquire()
+				defer spec.Slots.release()
+			}
 
 			var res agentResult
 			if it.Input != nil {

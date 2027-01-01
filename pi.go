@@ -140,8 +140,12 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 			if r.Ctx.Scratch != "" {
 				scratch = r.Ctx.Scratch
 			}
-			if state == Investigate && r.Ctx.UnitIdx >= 0 && r.Ctx.UnitIdx < len(r.Ctx.Units) {
-				unit = r.Ctx.Units[r.Ctx.UnitIdx].ID
+			if state == Investigate {
+				if spec.UnitID != "" {
+					unit = spec.UnitID
+				} else if r.Ctx.UnitIdx >= 0 && r.Ctx.UnitIdx < len(r.Ctx.Units) {
+					unit = r.Ctx.Units[r.Ctx.UnitIdx].ID
+				}
 			}
 			if rounds == 0 {
 				rounds = r.Ctx.Rounds
@@ -245,7 +249,7 @@ func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTrans
 	} else if state == Distill && r.distillBundle != "" {
 		files = r.distillBundle
 	}
-	scratchMount, err := r.scratchSpec(state)
+	scratchMount, err := r.scratchSpecFor(state, spec.UnitID)
 	if err != nil {
 		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
 		res.Out, res.Err = Invalid, err

@@ -403,6 +403,7 @@ type Run struct {
 	Notes        map[string]string
 	scratchDir       string
 	agentScratch     string
+	unitScratchMu    sync.Mutex
 	unitScratch      map[string]string
 	distillBundle    string
 	sessionSequencer atomic.Uint64
@@ -611,30 +612,39 @@ func (r *Run) effectiveSandbox() SandboxConfig {
 
 // scratchSpec computes the host and sandbox-visible scratch mount for state s.
 func (r *Run) scratchSpec(s State) (ScratchMount, error) {
+	return r.scratchSpecFor(s, "")
+}
+
+// scratchSpecFor computes the host and sandbox-visible scratch mount for state s and an explicit unitID.
+func (r *Run) scratchSpecFor(s State, unitID string) (ScratchMount, error) {
 	if r == nil || r.agentScratch == "" {
 		return ScratchMount{}, nil
 	}
 	host := r.agentScratch
 	readOnly := true
-	unitID := ""
 	switch s {
 	case Execute:
 		readOnly = false
 	case Investigate:
 		readOnly = false
-		if r.Ctx != nil && r.Ctx.UnitIdx >= 0 && r.Ctx.UnitIdx < len(r.Ctx.Units) {
+		if unitID == "" && r.Ctx != nil && r.Ctx.UnitIdx >= 0 && r.Ctx.UnitIdx < len(r.Ctx.Units) {
 			unitID = r.Ctx.Units[r.Ctx.UnitIdx].ID
 		}
 		if unitID == "" {
 			unitID = "unit-0"
 		}
 		safe := sanitizeUnitID(unitID)
+		r.unitScratchMu.Lock()
 		if prev, ok := r.unitScratch[unitID]; ok {
 			host = prev
 		} else {
 			host = filepath.Join(r.agentScratch, "unit-"+safe)
+			if r.unitScratch == nil {
+				r.unitScratch = map[string]string{}
+			}
 			r.unitScratch[unitID] = host
 		}
+		r.unitScratchMu.Unlock()
 	case Plan, Review, Diagnose, Summarize, Resolve, Distill:
 		if s == Distill {
 			// Distill reads only the curated evidence bundle via files, never raw scratch/transcripts.
@@ -672,7 +682,12 @@ func (r *Run) scratchSpec(s State) (ScratchMount, error) {
 
 // visibleScratchPath returns the scratch path visible inside the sandbox for state s.
 func (r *Run) visibleScratchPath(s State) string {
-	m, err := r.scratchSpec(s)
+	return r.visibleScratchPathFor(s, "")
+}
+
+// visibleScratchPathFor returns the scratch path visible inside the sandbox for state s and an explicit unitID.
+func (r *Run) visibleScratchPathFor(s State, unitID string) string {
+	m, err := r.scratchSpecFor(s, unitID)
 	if err != nil || m.Guest == "" {
 		if r != nil && r.Ctx != nil {
 			return r.Ctx.Scratch
