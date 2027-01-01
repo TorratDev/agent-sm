@@ -143,6 +143,9 @@ func compilePrompt(in PromptInput) (PromptTree, error) {
 	}
 
 	user := in.Preamble + in.Notes
+	if in.Profile.FieldGuideDir != "" {
+		user += fieldGuidePointerText()
+	}
 	for _, slot := range slotOrder {
 		val := in.Untrusted[slot.name]
 		if val == "" {

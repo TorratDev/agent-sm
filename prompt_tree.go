@@ -18,8 +18,11 @@ type PromptManifest struct {
 	Profile      string            `json:"profile"`     // sha256 of canonical profile JSON
 	Models       map[string]string `json:"models"`      // state name -> resolved model
 	Schemas      map[string]string `json:"schemas"`     // state name -> result JSON schema
-	Notes        string            `json:"notes"`       // sha256 of frozen notes dir content; "" when none
-	ManifestHash string            `json:"manifest_hash"`
+	Notes             string            `json:"notes"`                         // sha256 of frozen notes dir content; "" when none
+	FieldGuideDigest  string            `json:"field_guide_digest,omitempty"`  // sha256:<hex> of host init.md bytes; "" when unconfigured
+	FieldGuideMount   string            `json:"field_guide_mount,omitempty"`   // "/field-guide/init.md" when configured
+	FieldGuidePointer string            `json:"field_guide_pointer,omitempty"` // exact short pointer string passed to Prompt Compiler
+	ManifestHash      string            `json:"manifest_hash"`
 }
 
 // manifestHash computes the deterministic SHA-256 hex digest of m excluding ManifestHash.
@@ -120,13 +123,26 @@ func buildPromptManifest(p Profile, st *StepTable, notes map[string]string, note
 	if err != nil {
 		return nil, err
 	}
+	var fgDigest, fgMount, fgPointer string
+	if p.FieldGuideDir != "" {
+		var derr error
+		fgDigest, derr = fieldGuideInitDigest(p.FieldGuideDir)
+		if derr != nil {
+			return nil, derr
+		}
+		fgMount = fieldGuideIndexMount
+		fgPointer = fieldGuidePointerText()
+	}
 	m := &PromptManifest{
-		Version:    PromptManifestVersion,
-		PromptTree: map[string]string{},
-		Profile:    sha256Hex(profBytes),
-		Models:     map[string]string{},
-		Schemas:    map[string]string{},
-		Notes:      notesHash,
+		Version:           PromptManifestVersion,
+		PromptTree:        map[string]string{},
+		Profile:           sha256Hex(profBytes),
+		Models:            map[string]string{},
+		Schemas:           map[string]string{},
+		Notes:             notesHash,
+		FieldGuideDigest:  fgDigest,
+		FieldGuideMount:   fgMount,
+		FieldGuidePointer: fgPointer,
 	}
 	for s := State(0); s < numSteps; s++ {
 		var step Step
@@ -164,6 +180,12 @@ func verifyManifestMatch(loaded, expected *PromptManifest) error {
 	if loaded.Notes != expected.Notes {
 		return fmt.Errorf("manifest notes mismatch: frozen %s, current %s", loaded.Notes, expected.Notes)
 	}
+	if loaded.FieldGuideDigest != expected.FieldGuideDigest {
+		return fmt.Errorf("manifest field_guide_digest mismatch: frozen %s, current %s", loaded.FieldGuideDigest, expected.FieldGuideDigest)
+	}
+	if loaded.FieldGuidePointer != expected.FieldGuidePointer {
+		return fmt.Errorf("manifest field_guide_pointer mismatch")
+	}
 	if !maps.Equal(loaded.Models, expected.Models) {
 		return fmt.Errorf("manifest models mismatch")
 	}
@@ -184,6 +206,15 @@ func ensurePromptManifest(r *Run) (*PromptManifest, error) {
 	}
 	if r.scratchDir == "" {
 		return nil, fmt.Errorf("run scratch directory is empty")
+	}
+	if r.Profile.FieldGuideDir != "" {
+		repo := ""
+		if r.Ctx != nil {
+			repo = r.Ctx.Repo
+		}
+		if _, err := validateFieldGuideDirRuntime(r.Profile.FieldGuideDir, repo); err != nil {
+			return nil, err
+		}
 	}
 	notes, notesHash, err := readNotesDir(r.Profile.NotesDir, r.Steps)
 	if err != nil {

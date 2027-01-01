@@ -29,6 +29,7 @@ type RunRecord struct {
 	DiffHash      string         `json:"diff_hash,omitempty"`
 	PR            string         `json:"pr,omitempty"`
 	PRHead        string         `json:"pr_head,omitempty"`
+	CommitSHA     string         `json:"commit_sha,omitempty"`
 	FollowUps     []string       `json:"follow_ups,omitempty"`
 	Visits        map[string]int `json:"visits,omitempty"`
 	Rounds        int            `json:"rounds"`

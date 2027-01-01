@@ -29,6 +29,7 @@ func TestGraphNodesComplete(t *testing.T) {
 		"summarize":   "offgraph",
 		"diagnose":    "offgraph",
 		"resolve":     "offgraph",
+		"distill":     "offgraph",
 	}
 	for s := State(0); s < numSteps; s++ {
 		name := steps[s].Name

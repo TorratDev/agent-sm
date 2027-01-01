@@ -350,9 +350,10 @@ type Run struct {
 	recordMu     sync.RWMutex
 	Manifest     *PromptManifest
 	Notes        map[string]string
-	scratchDir   string
-	agentScratch string
-	unitScratch  map[string]string
+	scratchDir    string
+	agentScratch  string
+	unitScratch   map[string]string
+	distillBundle string
 }
 
 // NewRun constructs an isolated Run for id and profile.
@@ -569,7 +570,11 @@ func (r *Run) scratchSpec(s State) (ScratchMount, error) {
 			host = filepath.Join(r.agentScratch, "unit-"+safe)
 			r.unitScratch[unitID] = host
 		}
-	case Plan, Review, Diagnose, Summarize, Resolve:
+	case Plan, Review, Diagnose, Summarize, Resolve, Distill:
+		if s == Distill {
+			// Distill reads only the curated evidence bundle via files, never raw scratch/transcripts.
+			return ScratchMount{}, nil
+		}
 		readOnly = true
 	default:
 		readOnly = true

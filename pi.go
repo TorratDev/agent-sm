@@ -111,7 +111,11 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 		defer os.RemoveAll(dir)
 	}
 	// pi reads its system prompt and the user message from files: argv has a size limit on Windows.
-	systemPath, messagePath := filepath.Join(dir, "system.md"), filepath.Join(dir, "prompt.md")
+	promptDir := dir
+	if state == Distill && r.distillBundle != "" {
+		promptDir = r.distillBundle
+	}
+	systemPath, messagePath := filepath.Join(promptDir, "system.md"), filepath.Join(promptDir, "prompt.md")
 	message := tree.User + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + tree.Schema
 	pHash := promptHash(tree.System, message)
 	if r.Telemetry != nil {
@@ -143,6 +147,8 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	files := dir
 	if state == Diagnose {
 		files = c.Scratch // the auditor reads the run's run.log, events.jsonl, ctx.json and transcripts there
+	} else if state == Distill && r.distillBundle != "" {
+		files = r.distillBundle
 	}
 	scratchMount, err := r.scratchSpec(state)
 	if err != nil {
@@ -394,9 +400,12 @@ func escapeControlChars(s string) string {
 // reach argv. Every step gets a shell: the sandbox, not a command list, limits what it reaches,
 // and steps that do not edit see the worktree read-only.
 func piArgs(step Step, model, systemPath, messagePath string) []string {
-	tools := "read,grep,find,ls,bash"
-	if step.Edit {
-		tools += ",edit,write"
+	tools := step.Tools
+	if tools == "" {
+		tools = "read,grep,find,ls,bash"
+		if step.Edit {
+			tools += ",edit,write"
+		}
 	}
 	return []string{"-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills",
 		"--no-prompt-templates", "--no-themes", "--no-mcp", "--tools", tools,
