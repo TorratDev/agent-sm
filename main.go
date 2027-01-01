@@ -28,9 +28,11 @@ var promptFS embed.FS
 
 // Unit is one investigation session's share of the work.
 type Unit struct {
-	ID     string   `json:"id"`
-	Title  string   `json:"title"`
-	Points []string `json:"points"`
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Points    []string `json:"points"`
+	DependsOn []string `json:"depends_on,omitempty"` // unit ids this unit waits for
+	Parallel  bool     `json:"parallel,omitempty"`   // opt-in flag for concurrent execution
 }
 
 type State int
@@ -141,7 +143,7 @@ func init() { // not a composite literal at package level: the step functions re
 		Prepare: {Name: "prepare", Run: prepare, Outs: []Out{Ok, Blocked, Fail}},
 		Plan: {Name: "plan", Run: plan, Outs: []Out{Ok, Direct, Blocked, Split, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "planner", Model: piDecisionModel,
-			Schema: `{"type":"object","properties":{"status":{"enum":["plan","blocked"]},"objective":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"points_derived":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"},"minItems":1},"verification":{"type":"string"},"needs_investigation":{"type":"boolean"},"fits_one_pr":{"type":"boolean"},"units":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}}},"required":["id","title","points"],"additionalProperties":false},"maxItems":12}},"required":["status","objective","points","points_derived","files","verification","needs_investigation","fits_one_pr","units"],"additionalProperties":false}`},
+			Schema: `{"type":"object","properties":{"status":{"enum":["plan","blocked"]},"objective":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"points_derived":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"},"minItems":1},"verification":{"type":"string"},"needs_investigation":{"type":"boolean"},"fits_one_pr":{"type":"boolean"},"units":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"parallel":{"type":"boolean"}},"required":["id","title","points"],"additionalProperties":false},"maxItems":12}},"required":["status","objective","points","points_derived","files","verification","needs_investigation","fits_one_pr","units"],"additionalProperties":false}`},
 		Investigate: {Name: "investigate", Run: investigate, Outs: []Out{Ok, More, Blocked, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "investigator", Model: "anthropic/claude-sonnet-5-5", // deepseek-v4.1-flash gave invalid JSON (run #612)
 			Schema: `{"type":"object","properties":{"status":{"enum":["evidence","blocked"]},"evidence":{"type":"string"},"handoff":{"type":"string"}},"required":["status","evidence"],"additionalProperties":false}`},
@@ -317,9 +319,10 @@ type Ctx struct {
 	PR              string // the PR number publish opened, for the follow-up note
 	CommitSHA       string `json:"commit_sha,omitempty"` // final commit SHA from publish
 	Partial         bool   // the last execute said "partial"; the PASS review then sets it from its remaining list, and the run files a follow-up when true
-	Units           []Unit // plan -> investigate: one session per unit, each sized for about 30 minutes
+	Units           []Unit          // plan -> investigate: one session per unit, each sized for about 30 minutes
 	UnitIdx         int
-	Handoff         string // notes earlier units leave for later ones
+	CompletedUnits  map[string]bool `json:"completed_units,omitempty"`
+	Handoff         string          // notes earlier units leave for later ones
 	BlockedUnits    int
 	Cost            float64 // known pi usage in USD
 	CostUnknown     int     // sessions without complete native usage
@@ -606,13 +609,17 @@ func exportState() string {
 // dispatchInput builds the PromptInput for a pipeline agent step, keeping trusted
 // dispatch text separate from delimited, capped untrusted slots.
 func dispatchInput(r *Run, state State, extra string, untrusted map[string]string) PromptInput {
+	return dispatchInputFor(r, state, "", extra, untrusted)
+}
+
+func dispatchInputFor(r *Run, state State, unitID, extra string, untrusted map[string]string) PromptInput {
 	c := r.Ctx
 	step := r.Step(state)
 	project := ""
 	if r.Profile.Legacy {
 		project = fmt.Sprintf(" Ghidra copy: %s. Export: %s.", c.Ghidra, c.Export)
 	}
-	scratch := r.visibleScratchPath(state)
+	scratch := r.visibleScratchPathFor(state, unitID)
 	preamble := fmt.Sprintf("Dispatch: you are the %s.%s Issue #%d. Scratch directory: %s.%s\n\nStart now.",
 		step.Role, project, c.Issue, scratch, extra)
 	slots := map[string]string{
@@ -669,6 +676,9 @@ func validatePlanResult(r *planResult) error {
 		}
 		seen[id] = true
 	}
+	if err := validateUnitGraph(r.Units); err != nil {
+		return err
+	}
 	if r.IssuePlan != nil && len(r.IssuePlan.Items) > 0 {
 		if err := r.IssuePlan.validate(); err != nil {
 			return fmt.Errorf("issue_plan: %w", err)
@@ -704,6 +714,7 @@ func plan(r *Run) Out {
 	}
 	if r.Rounds > 0 { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
 		c.UnitIdx, c.BlockedUnits = 0, 0
+		c.CompletedUnits = nil
 		c.Feedback = "your last session stopped as blocked and the task was re-planned. Its report:\n" + c.Summary
 		c.Evidence, c.Handoff, c.LastRevise = "", "", ""
 	}
@@ -725,41 +736,245 @@ func plan(r *Run) Out {
 	return Ok
 }
 
-func investigate(r *Run) Out {
-	c := r.Ctx
-	var res struct {
-		Status   string
-		Evidence string
-		Handoff  string
-	}
-	u := Unit{ID: "all", Title: c.Objective, Points: c.Points}
-	if len(c.Units) > 0 {
-		if c.UnitIdx < 0 || c.UnitIdx >= len(c.Units) {
-			r.Event(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
-			return Blocked
+func indexOfUnit(units []Unit, id string) int {
+	for i, u := range units {
+		if u.ID == id {
+			return i
 		}
-		u = c.Units[c.UnitIdx]
 	}
-	extra := fmt.Sprintf(" Unit %d of %d: %s (%s). Your points: %s. Objective: %s. This unit must fit about 30 minutes: stop when its points are answered; "+
-		"if you cannot finish in that time, return what you have and say what is open.", c.UnitIdx+1, max(1, len(c.Units)), u.ID, u.Title, strings.Join(u.Points, "; "), c.Objective)
-	untrusted := map[string]string{}
-	if c.Handoff != "" {
-		untrusted["handoff"] = c.Handoff
+	return -1
+}
+
+// validateUnitGraph verifies that unit depends_on references are valid, non-duplicate, non-self, and acyclic.
+func validateUnitGraph(units []Unit) error {
+	for _, u := range units {
+		seenDep := make(map[string]bool, len(u.DependsOn))
+		for _, dep := range u.DependsOn {
+			if dep == u.ID {
+				return fmt.Errorf("unit %q cannot depend on itself", u.ID)
+			}
+			if seenDep[dep] {
+				return fmt.Errorf("unit %q has duplicate dependency %q", u.ID, dep)
+			}
+			seenDep[dep] = true
+			if indexOfUnit(units, dep) < 0 {
+				return fmt.Errorf("unit %q depends on unknown unit %q", u.ID, dep)
+			}
+		}
 	}
-	if o := agentPrompt(r, Investigate, dispatchInput(r, Investigate, extra, untrusted), &res); o != Ok {
-		return o // the unit index does not move, so an invalid-output retry redoes the same unit
+	waves := unitWaves(units)
+	assigned := 0
+	for _, w := range waves {
+		assigned += len(w)
 	}
-	if res.Status == "blocked" {
-		c.BlockedUnits++
-		c.Evidence += fmt.Sprintf("\n\n## Unit %s BLOCKED\n%s", u.ID, res.Evidence)
-	} else {
-		c.Evidence += fmt.Sprintf("\n\n## Unit %s\n%s", u.ID, res.Evidence)
+	if assigned != len(units) {
+		return fmt.Errorf("unit dependencies contain a cycle")
 	}
-	if res.Handoff != "" {
-		c.Handoff += "\n- " + u.ID + ": " + res.Handoff
+	return nil
+}
+
+// unitWaves partitions unit indices into dependency waves, preserving ascending plan order within each wave.
+func unitWaves(units []Unit) [][]int {
+	n := len(units)
+	if n == 0 {
+		return nil
+	}
+	assigned := make([]bool, n)
+	var waves [][]int
+	remaining := n
+	for remaining > 0 {
+		var wave []int
+		for i, u := range units {
+			if assigned[i] {
+				continue
+			}
+			ready := true
+			for _, dep := range u.DependsOn {
+				di := indexOfUnit(units, dep)
+				if di < 0 || !assigned[di] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				wave = append(wave, i)
+			}
+		}
+		if len(wave) == 0 {
+			break // cycle or unresolved dependency
+		}
+		for _, idx := range wave {
+			assigned[idx] = true
+		}
+		waves = append(waves, wave)
+		remaining -= len(wave)
+	}
+	return waves
+}
+
+var unitSlots = newSlots(1)
+
+func unitSlotLimit(p Profile) int {
+	if p.Concurrency > 0 {
+		return p.Concurrency
+	}
+	return 1
+}
+
+type unitResult struct {
+	Unit     Unit
+	Status   string
+	Evidence string
+	Handoff  string
+}
+
+func isUnitDone(c *Ctx, idx int) bool {
+	if c.CompletedUnits != nil {
+		return c.CompletedUnits[c.Units[idx].ID]
+	}
+	return idx < c.UnitIdx
+}
+
+func mergeUnitResults(c *Ctx, results []unitResult) {
+	handoffUpdated := false
+	for _, res := range results {
+		if res.Status == "blocked" {
+			c.BlockedUnits++
+			c.Evidence += fmt.Sprintf("\n\n## Unit %s BLOCKED\n%s", res.Unit.ID, res.Evidence)
+		} else {
+			c.Evidence += fmt.Sprintf("\n\n## Unit %s\n%s", res.Unit.ID, res.Evidence)
+		}
+		if res.Handoff != "" {
+			c.Handoff += "\n- " + res.Unit.ID + ": " + res.Handoff
+			handoffUpdated = true
+		}
+	}
+	if handoffUpdated && c.Scratch != "" {
 		os.WriteFile(filepath.Join(c.Scratch, "handoff.md"), []byte(c.Handoff), 0o644)
 	}
-	c.UnitIdx++
+}
+
+func investigate(r *Run) Out {
+	c := r.Ctx
+	if len(c.Units) == 0 {
+		var res struct {
+			Status   string
+			Evidence string
+			Handoff  string
+		}
+		u := Unit{ID: "all", Title: c.Objective, Points: c.Points}
+		extra := fmt.Sprintf(" Unit 1 of 1: %s (%s). Your points: %s. Objective: %s. This unit must fit about 30 minutes: stop when its points are answered; "+
+			"if you cannot finish in that time, return what you have and say what is open.", u.ID, u.Title, strings.Join(u.Points, "; "), c.Objective)
+		untrusted := map[string]string{}
+		if c.Handoff != "" {
+			untrusted["handoff"] = c.Handoff
+		}
+		if o := agentPrompt(r, Investigate, dispatchInput(r, Investigate, extra, untrusted), &res); o != Ok {
+			return o
+		}
+		mergeUnitResults(c, []unitResult{{Unit: u, Status: res.Status, Evidence: res.Evidence, Handoff: res.Handoff}})
+		if c.BlockedUnits >= 1 {
+			return Blocked
+		}
+		return Ok
+	}
+
+	if c.UnitIdx < 0 || c.UnitIdx >= len(c.Units) {
+		r.Event(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
+		return Blocked
+	}
+
+	waves := unitWaves(c.Units)
+	var runIndices []int
+	for _, wave := range waves {
+		for _, idx := range wave {
+			if !isUnitDone(c, idx) {
+				runIndices = append(runIndices, idx)
+			}
+		}
+		if len(runIndices) > 0 {
+			break
+		}
+	}
+	if len(runIndices) == 0 {
+		r.Event(map[string]any{"event": "invalid-unit-index", "index": c.UnitIdx, "units": len(c.Units)})
+		return Blocked
+	}
+
+	handoffSnapshot := c.Handoff
+	step := r.Step(Investigate)
+	limit := unitSlotLimit(r.Profile)
+	unitSlots.resize(limit)
+
+	items := make([]agentWorkItem, len(runIndices))
+	for wi, idx := range runIndices {
+		u := c.Units[idx]
+		extra := fmt.Sprintf(" Unit %d of %d: %s (%s). Your points: %s. Objective: %s. This unit must fit about 30 minutes: stop when its points are answered; "+
+			"if you cannot finish in that time, return what you have and say what is open.", idx+1, len(c.Units), u.ID, u.Title, strings.Join(u.Points, "; "), c.Objective)
+		untrusted := map[string]string{}
+		if handoffSnapshot != "" {
+			untrusted["handoff"] = handoffSnapshot
+		}
+		in := dispatchInputFor(r, Investigate, u.ID, extra, untrusted)
+		items[wi] = agentWorkItem{
+			ID: "unit-" + strconv.Itoa(idx),
+			Spec: agentSpec{
+				State:    Investigate,
+				Name:     "unit-" + strconv.Itoa(idx),
+				UnitID:   u.ID,
+				Role:     step.Role,
+				Model:    stepModel(r.Profile, step),
+				Schema:   step.Schema,
+				LimitUSD: r.Profile.SessionLimit,
+				Slots:    unitSlots,
+			},
+			Input: &in,
+		}
+	}
+
+	rawResults := runParallel(r, items, limit)
+	decoded := make([]unitResult, len(runIndices))
+	for wi, raw := range rawResults {
+		if raw.Out != Ok {
+			return raw.Out // atomic wave: no merge or UnitIdx advance on failure
+		}
+		var res struct {
+			Status   string
+			Evidence string
+			Handoff  string
+		}
+		if err := json.Unmarshal(raw.Value, &res); err != nil {
+			if c != nil {
+				c.rejected = err.Error()
+			}
+			return Invalid
+		}
+		decoded[wi] = unitResult{
+			Unit:     c.Units[runIndices[wi]],
+			Status:   res.Status,
+			Evidence: res.Evidence,
+			Handoff:  res.Handoff,
+		}
+	}
+
+	mergeUnitResults(c, decoded)
+	if c.CompletedUnits == nil {
+		c.CompletedUnits = make(map[string]bool, len(c.Units))
+		for i := 0; i < c.UnitIdx; i++ {
+			c.CompletedUnits[c.Units[i].ID] = true
+		}
+	}
+	for _, idx := range runIndices {
+		c.CompletedUnits[c.Units[idx].ID] = true
+	}
+	c.UnitIdx = len(c.Units)
+	for i, u := range c.Units {
+		if !c.CompletedUnits[u.ID] {
+			c.UnitIdx = i
+			break
+		}
+	}
+
 	switch {
 	case c.UnitIdx < len(c.Units):
 		return More

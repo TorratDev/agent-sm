@@ -102,6 +102,7 @@ type Profile struct {
 	Linear         LinearConfig        `json:"linear,omitempty"`
 	Management     ManagementConfig    `json:"management,omitempty"`
 	Review         ReviewPanel         `json:"review,omitempty"`
+	Decision       DecisionPolicy      `json:"decision,omitempty"`
 	Transcripts    bool                `json:"transcripts"`
 	Concurrency    int                 `json:"concurrency,omitempty"` // queued issues `serve` runs at once; 0 or 1 is one at a time
 }
@@ -118,6 +119,7 @@ func finiteNonnegative(n float64) bool {
 func defaultProfile(provider string) Profile {
 	return Profile{Provider: provider, SessionLimit: 2, RunLimit: 20, TimeoutMinutes: 60, Base: "origin/main",
 		Models: map[string]string{}, Commands: map[string][]string{},
+		Decision:    defaultDecisionPolicy(),
 		Transcripts: true} // on until runs stop erroring; turn off with "transcripts": false or SM_TRANSCRIPTS=0
 }
 
@@ -421,6 +423,9 @@ func (p Profile) validateFor(managementOnly bool) error {
 		return fmt.Errorf("base must be origin/<branch> or a local branch name")
 	}
 	if err := p.Review.validate(); err != nil {
+		return err
+	}
+	if err := p.Decision.validate(); err != nil {
 		return err
 	}
 	if err := p.Jira.validate(); err != nil {
