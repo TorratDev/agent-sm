@@ -272,15 +272,15 @@ func TestRolePromptProbePythonRequiresLegacy(t *testing.T) {
 	if got := probePython(p); got != defaultProbePython {
 		t.Fatalf("non-legacy probePython = %q", got)
 	}
-	if text := rolePrompt(p, steps[Execute]); strings.Contains(text, "/custom/probe/python") {
-		t.Fatal("non-legacy role prompt used SM_PROBE_PYTHON")
+	if tree, err := compilePrompt(PromptInput{State: Execute, Step: steps[Execute], Profile: p}); err != nil || strings.Contains(tree.System, "/custom/probe/python") {
+		t.Fatalf("non-legacy role prompt used SM_PROBE_PYTHON or errored: %v", err)
 	}
 	p.Legacy = true
 	if got := probePython(p); got != "/custom/probe/python" {
 		t.Fatalf("legacy probePython = %q", got)
 	}
-	if text := rolePrompt(p, steps[Execute]); !strings.Contains(text, "/custom/probe/python") {
-		t.Fatal("legacy role prompt did not substitute SM_PROBE_PYTHON")
+	if tree, err := compilePrompt(PromptInput{State: Execute, Step: steps[Execute], Profile: p}); err != nil || !strings.Contains(tree.System, "/custom/probe/python") {
+		t.Fatalf("legacy role prompt did not substitute SM_PROBE_PYTHON or errored: %v", err)
 	}
 }
 

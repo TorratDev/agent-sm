@@ -323,8 +323,15 @@ func resolveConflicts(r *Run) bool {
 		}
 		stopped, _ := git(r, "log", "-1", "--format=%h %s", "REBASE_HEAD")
 		var res struct{ Status, Summary string }
-		prompt := fmt.Sprintf("Issue #%d: %s\nCommit being applied: %s\nConflicted files:\n%s", c.Issue, c.Title, stopped, files)
-		if agent(r, Resolve, prompt, &res) != Ok || res.Status != "resolved" {
+		in := PromptInput{
+			State:    Resolve,
+			Preamble: fmt.Sprintf("Issue #%d\nCommit being applied: %s\nConflicted files:\n%s", c.Issue, stopped, files),
+			Untrusted: map[string]string{
+				"issue":    fmt.Sprintf("#%d: %s", c.Issue, c.Title),
+				"comments": c.Comments,
+			},
+		}
+		if agentPrompt(r, Resolve, in, &res) != Ok || res.Status != "resolved" {
 			r.Event(map[string]any{"event": "publish-error", "err": "rebase conflict not resolved", "files": files, "summary": res.Summary})
 			return false
 		}
@@ -396,8 +403,17 @@ func followUpBody(r *Run, reason string) string {
 		return tail(raw, 60000)
 	}
 	var res struct{ Body string }
-	prompt := fmt.Sprintf("Issue #%d: %s\nReason for the follow-up: %s\n\n%s", c.Issue, c.Title, reason, tail(raw, 60000))
-	if agent(r, Summarize, prompt, &res) != Ok || strings.TrimSpace(res.Body) == "" {
+	in := PromptInput{
+		State:    Summarize,
+		Preamble: fmt.Sprintf("Issue #%d\nReason for the follow-up: %s", c.Issue, reason),
+		Untrusted: map[string]string{
+			"issue":    fmt.Sprintf("#%d: %s", c.Issue, c.Title),
+			"summary":  c.Summary,
+			"feedback": c.Feedback,
+			"evidence": c.Evidence,
+		},
+	}
+	if agentPrompt(r, Summarize, in, &res) != Ok || strings.TrimSpace(res.Body) == "" {
 		return tail(raw, 60000)
 	}
 	return res.Body
@@ -580,16 +596,27 @@ func auditRun(ctx context.Context, dir, repo, exit string, profile Profile, sb S
 	if err != nil {
 		return nil, err
 	}
+	if _, err := ensurePromptManifest(r); err != nil {
+		return nil, err
+	}
 	events, _ := os.ReadFile(filepath.Join(dir, "events.jsonl"))
 	seenDir, seenRepo := dir, c.Repo // the paths as the auditor's sandbox shows them
 	if sb.Mode == "podman" && !sb.Off {
 		// podman mounts the scratch directory (the diagnose step's prompt files) at /sm and the repo at /work
 		seenDir, seenRepo = "/sm (host path "+dir+")", "/work (host path "+c.Repo+")"
 	}
-	prompt := fmt.Sprintf("Issue #%d: %s\nExit: %s\nScratch directory: %s (run.log, events.jsonl, ctx.json, transcripts/)\nRepository: %s\n\nLast feedback:\n%s\n\nLast verdict:\n%s\n\nEvent log (tail):\n%s",
-		c.Issue, c.Title, exit, seenDir, seenRepo, tail(c.Feedback, 4000), tail(c.Verdict, 2000), tail(string(events), 20000))
+	in := PromptInput{
+		State:    Diagnose,
+		Preamble: fmt.Sprintf("Issue #%d\nExit: %s\nScratch directory: %s (run.log, events.jsonl, ctx.json, transcripts/)\nRepository: %s", c.Issue, exit, seenDir, seenRepo),
+		Untrusted: map[string]string{
+			"issue":    fmt.Sprintf("#%d: %s", c.Issue, c.Title),
+			"feedback": tail(c.Feedback, 4000),
+			"verdict":  tail(c.Verdict, 2000),
+			"logs":     tail(string(events), 20000),
+		},
+	}
 	var d Diagnosis
-	if o := agent(r, Diagnose, prompt, &d); o != Ok {
+	if o := agentPrompt(r, Diagnose, in, &d); o != Ok {
 		return nil, fmt.Errorf("the auditor session ended %s", o)
 	}
 	d.Exit = exit
