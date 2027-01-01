@@ -12,6 +12,7 @@ BIN=$INST/agent-sm
 
 port() { cat "$INST/port" 2>/dev/null || echo "${VERIFY_PORT:-8799}"; }
 url() { echo "http://127.0.0.1:$(port)"; }
+tok() { cat "$INST/state/serve-token" 2>/dev/null; }
 rev() { echo "$(git -C "$REPO" rev-parse HEAD)$(git -C "$REPO" diff --quiet HEAD -- . ':!.claude' || echo +dirty)"; }
 # Ours means: the recorded pid is alive and is running the binary we built.
 ours() {
@@ -45,7 +46,7 @@ launch)
     setsid "$BIN" serve "127.0.0.1:$p" >"$INST/server.log" 2>&1 &
   echo $! >"$INST/pid"
   for _ in $(seq 50); do
-    if curl -fs "$(url)/api/state" 2>/dev/null | grep -q '"issue":"359"'; then
+    if curl -fs -H "X-SM-Token: $(tok)" "$(url)/api/state" 2>/dev/null | grep -q '"issue":"359"'; then
       echo "ready: $(url)  evidence: $(evidence)"; exit 0
     fi
     sleep 0.2
@@ -57,14 +58,14 @@ doctor)
   check() { if eval "$2" >/dev/null 2>&1; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
   check "process is ours (pid file -> $BIN)" ours
   check "page answers at $(url)" 'curl -fs "$(url)/" | grep -q "<title>agent-sm</title>"'
-  check "graph has transitions" 'curl -fs "$(url)/api/graph" | grep -q "\"from\":\"prepare\""'
-  check "seeded run 359 is shown" 'curl -fs "$(url)/api/state" | grep -q "\"issue\":\"359\""'
+  check "graph has transitions" 'curl -fs -H "X-SM-Token: $(tok)" "$(url)/api/graph" | grep -q "\"from\":\"prepare\""'
+  check "seeded run 359 is shown" 'curl -fs -H "X-SM-Token: $(tok)" "$(url)/api/state" | grep -q "\"issue\":\"359\""'
   check "build matches checkout ($(cat "$INST/rev" 2>/dev/null))" '[ "$(cat "$INST/rev")" = "$(rev)" ]'
   exit $bad
   ;;
 api) # api GET /api/graph   |   api POST /api/folders '{"path":"/tmp"}'
   ours || { echo "no instance of ours; run '$0 launch'" >&2; exit 1; }
-  token=$(curl -fs "$(url)/" | sed -n 's/^const TOKEN = "\(.*\)";$/\1/p')
+  token=$(tok)
   curl -sS -w '\nHTTP %{http_code}\n' -X "$2" -H "X-SM-Token: $token" -H 'Content-Type: application/json' \
     ${4:+-d "$4"} "$(url)$3"
   ;;

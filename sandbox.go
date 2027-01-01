@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -117,25 +119,65 @@ var bwrapOverlay = sync.OnceValue(func() bool {
 	return strings.Contains(string(out), "--overlay-src")
 })
 
-// sandboxEnv is the agent environment without anything that reaches GitHub or SSH.
+// sandboxEnvAllow is the complete set of host variables an agent session inherits.
+// An allowlist is deliberate: provider keys (OPENCODE_API_KEY, ANTHROPIC_API_KEY,
+// OPENAI_API_KEY, ...), cloud credentials and tracker tokens must never reach an agent,
+// and new secret variables added to the host stay private without a code change.
+var sandboxEnvAllow = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true,
+	"TERM": true, "COLORTERM": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
+	"NO_COLOR": true, "FORCE_COLOR": true, "CI": true,
+	"TMPDIR": true, "TEMP": true, "TMP": true,
+	// Windows process essentials for the podman client (no secrets).
+	"SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true, "OS": true,
+	"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+	"PROGRAMFILES": true, "PROGRAMFILES(X86)": true, "PROGRAMDATA": true,
+	"NUMBER_OF_PROCESSORS": true, "PROCESSOR_ARCHITECTURE": true,
+}
+
+// sandboxEnv is the agent environment: only harmless host variables, with no API keys,
+// cloud credentials, GitHub tokens or SSH agent.
 func sandboxEnv() []string {
 	var env []string
 	for _, e := range cleanAgentEnv() {
-		switch k, _, _ := strings.Cut(e, "="); k {
-		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-			"SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS":
-			continue
+		k, _, _ := strings.Cut(e, "=")
+		if sandboxEnvAllow[k] {
+			env = append(env, e)
 		}
-		env = append(env, e)
 	}
 	return env
 }
 
-// bwrapArgs mounts the host read-only with an empty home and /tmp (directories under tmp, on
-// disk) and an empty /run, then
-// brings back read-only only what an agent needs: the PATH directories and toolchains under
+// sandboxCacheDir returns this job's private cache tree. Each job gets its own overlay upper/work
+// directories so concurrent sessions never share a writable overlayfs layer.
+func sandboxCacheDir(repo string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(repo)))
+	return filepath.Join(scratchRoot(), "sandbox-cache", "jobs", hex.EncodeToString(sum[:8]))
+}
+
+// sweepSandboxTmp removes session directories left behind by crashed runs. `serve` calls it on
+// startup, when no session from a previous server can still be using them.
+func sweepSandboxTmp() {
+	root := filepath.Join(scratchRoot(), "sandbox-tmp")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+	}
+}
+
+// bwrapArgs mounts an explicit read-only set of system directories (never the host root or
+// home wholesale), an empty home and /tmp (directories under tmp, on disk) and an empty /run,
+// then brings back read-only only what an agent needs: the PATH directories and toolchains under
 // home, pi's code and login, add_dirs and the prompt files. The worktree is the only host
 // directory it can write. Files written anywhere else vanish with the sandbox.
+//
+// Credential isolation note: pi's auth.json is currently mounted read-only with open network,
+// so a compromised agent can read (but not rotate) the host's model credential. Planned
+// hardening is a per-job credential broker or short-lived scoped token instead of mounting the
+// host's auth.json directly; see README "Sandbox credentials".
 func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -145,11 +187,16 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 	if err := errors.Join(os.MkdirAll(tmpDir, 0o700), os.MkdirAll(homeDir, 0o700)); err != nil {
 		return nil, err
 	}
-	args := []string{"--die-with-parent", "--new-session", "--unshare-all", "--share-net",
-		"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", tmpDir, "/tmp", "--tmpfs", "/run",
+	args := []string{"--die-with-parent", "--new-session", "--unshare-all", "--share-net"}
+	// Explicit read-only system mounts instead of `--ro-bind / /`: the agent never sees host
+	// /home, /root, /tmp, /var or arbitrary top-level directories.
+	for _, sys := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt"} {
+		args = append(args, "--ro-bind-try", sys, sys)
+	}
+	args = append(args, "--dev", "/dev", "--proc", "/proc", "--bind", tmpDir, "/tmp", "--tmpfs", "/run",
 		// systemd hosts point /etc/resolv.conf here; without it there is no DNS.
 		"--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-		"--bind", homeDir, home}
+		"--bind", homeDir, home)
 	ro := func(p string) { args = append(args, "--ro-bind-try", p, p) }
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir != "" && within(home, dir) {
@@ -172,7 +219,7 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 	// so it cannot poison what the host's checks build with, and its downloads persist between
 	// steps. With bwrap 0.11+ the host's cache is the read-only layer underneath, so what the host
 	// already downloaded is not fetched again.
-	cache := filepath.Join(scratchRoot(), "sandbox-cache")
+	cache := sandboxCacheDir(repo)
 	for _, c := range []struct{ name, dst string }{
 		{"go-mod", gomodcache}, {"go-build", gocache},
 		{"cargo-registry", filepath.Join(home, ".cargo", "registry")},
@@ -187,8 +234,8 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 			return nil, err
 		}
 		if st, err := os.Stat(c.dst); err == nil && st.IsDir() && bwrapOverlay() {
-			// shortcut: concurrent sessions share one upper directory, which overlayfs leaves undefined
-			// (no crash; a session may miss another's fresh download); give each job its own upper if that bites.
+			// Each job has its own upper/work pair under sandboxCacheDir(repo), so concurrent
+			// sessions never share a writable overlay layer.
 			args = append(args, "--overlay-src", c.dst, "--overlay", upper, work, c.dst)
 		} else {
 			args = append(args, "--bind", upper, c.dst)
@@ -196,6 +243,8 @@ func bwrapArgs(repo, files, tmp string, writable bool) ([]string, error) {
 	}
 	// pi's managed install and login. Its own state directory stays writable (it takes locks there).
 	// shortcut: assumes pi's installer layout (~/.pi/agent); an npm-global pi outside PATH dirs is not mounted.
+	// Credential isolation is still pending: auth.json is readable by any agent session because the
+	// sandbox has open network; planned replacement is a per-job credential broker/short-lived token.
 	agentDir := filepath.Join(home, ".pi", "agent")
 	for _, f := range []string{"bin", "install", "auth.json", "settings.json", "models-store.json"} {
 		ro(filepath.Join(agentDir, f))

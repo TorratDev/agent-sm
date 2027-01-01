@@ -56,8 +56,9 @@ code after launching: `stop`, then `launch` again. Run doctor first whenever any
 
 Two tiers. Use the tier the feature file names; a page journey is not proven by the API alone.
 
-**HTTP (what the page itself calls).** `verify.sh api` adds the page's `X-SM-Token` (scraped
-from `GET /`, as a browser would receive it) and prints the body plus an `HTTP <code>` line.
+**HTTP (what the page itself calls).** `verify.sh api` adds the `X-SM-Token` from the private
+`serve-token` file (the browser gets an HttpOnly session cookie from `GET /` instead) and prints
+the body plus an `HTTP <code>` line.
 
     verify.sh api GET  /api/state                       # {issue, status, events}: the run shown
     verify.sh api GET  /api/graph                       # transitions: [{from, out, to, exit?, limit?}]

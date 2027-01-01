@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -44,6 +46,43 @@ func TestPiArgsGiveOnlyEditStepsWriteTools(t *testing.T) {
 	edit := strings.Join(piArgs(Execute, piWorkModel, "s.md", "p.md"), " ")
 	if !strings.Contains(edit, "--tools read,grep,find,ls,bash,edit,write ") {
 		t.Fatalf("edit step args: %s", edit)
+	}
+}
+
+// Concurrent runs must not refresh the shared OAuth token at the same time.
+func TestPiAuthSerializesOAuthRefresh(t *testing.T) {
+	bin, lock, overlap := t.TempDir(), filepath.Join(t.TempDir(), "lock"), filepath.Join(t.TempDir(), "overlap")
+	writeFile(t, filepath.Join(bin, "pi"), `#!/bin/sh
+case "$2" in
+check) echo '{"status":"ready","provider":"p","authType":"oauth"}' ;;
+print-bearer-token)
+  if ! mkdir "$SM_TEST_LOCK" 2>/dev/null; then echo overlap > "$SM_TEST_OVERLAP"; fi
+  sleep 0.1
+  rmdir "$SM_TEST_LOCK" 2>/dev/null || true
+  ;;
+esac
+`, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SM_TEST_LOCK", lock)
+	t.Setenv("SM_TEST_OVERLAP", overlap)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- piAuth(context.Background(), "m", 60)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, err := os.ReadFile(overlap); err == nil {
+		t.Fatalf("concurrent OAuth refreshes overlapped: %s", b)
 	}
 }
 

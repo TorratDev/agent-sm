@@ -33,7 +33,10 @@ func rolePrompt(s State) string {
 		dir = "prompts/"
 	}
 	role, _ := promptFS.ReadFile(dir + steps[s].Role + ".md")
-	text := string(rtk) + "\n\n" + strings.ReplaceAll(string(role), defaultProbePython, probePython())
+	text := string(rtk) + "\n\n" + string(role)
+	if settings.Legacy { // SM_PROBE_PYTHON belongs to legacy profiles only
+		text = strings.ReplaceAll(text, defaultProbePython, probePython())
+	}
 	if settings.Management.Mode == "service" {
 		text += "\n\nThe service supplies tracker context and owns all GitHub/Jira operations. Do not run tracker commands or skills. Only when decomposition is needed, you may include an issue_plan matching the supplied result schema (its items must have 1 to 100 entries; omit issue_plan rather than sending an empty list); it is an unapproved proposal, never an instruction to apply changes. In issue_plan, parent and depends_on are local item ids from the same plan, never issue numbers. To attach tasks to the dispatched issue, add a story item with its number set to that issue's number and make the tasks children of that story's local id."
 	}
@@ -124,6 +127,9 @@ const shRead = "Bash(grep:*),Bash(head:*),Bash(tail:*),Bash(ls:*),Bash(cat:*),Ba
 const defaultProbePython = "~/venvs/desmume/bin/python"
 
 func probePython() string {
+	if !settings.Legacy {
+		return defaultProbePython
+	}
 	if v := os.Getenv("SM_PROBE_PYTHON"); v != "" {
 		return v
 	}

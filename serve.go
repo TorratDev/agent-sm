@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -123,7 +124,97 @@ type folderListing struct {
 	GitError    string        `json:"git_error,omitempty"`
 }
 
-func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Request) bool) {
+// configuredRoots returns the directories the folder browser and repository picker may
+// reach. SM_ALLOWED_ROOTS narrows them explicitly; otherwise the user's home directory is the
+// default. Configured add_dirs and extra roots (for example the serve repo) are included.
+func configuredRoots(extra ...string) []string {
+	var raw []string
+	if v := os.Getenv("SM_ALLOWED_ROOTS"); v != "" {
+		raw = append(raw, filepath.SplitList(v)...)
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		raw = append(raw, home)
+	}
+	raw = append(raw, settings.AddDirs...)
+	raw = append(raw, extra...)
+	return normalizeRoots(raw)
+}
+
+// normalizeRoots canonicalizes roots through filepath.EvalSymlinks and removes duplicates.
+func normalizeRoots(raw []string) []string {
+	seen := map[string]bool{}
+	var roots []string
+	for _, r := range raw {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		key := filepath.Clean(abs)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		roots = append(roots, abs)
+	}
+	return roots
+}
+
+func pathWithinAny(realPath string, roots []string) bool {
+	for _, root := range roots {
+		if within(root, realPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveAllowedPath resolves symlinks and requires the real path to stay inside an allowed root.
+func resolveAllowedPath(path string, roots []string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithinAny(real, roots) {
+		return "", fmt.Errorf("path %q is outside the allowed directories", path)
+	}
+	return real, nil
+}
+
+// allowedRepo canonicalizes a selected repository and re-checks the result after symlink
+// resolution, so a link inside an allowed root cannot select a repository outside it.
+func allowedRepo(path string, roots []string) (string, error) {
+	resolved, err := resolveAllowedPath(path, roots)
+	if err != nil {
+		return "", err
+	}
+	canonical, err := canonicalRepo(resolved)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(canonical)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithinAny(real, roots) {
+		return "", fmt.Errorf("repository %q is outside the allowed directories", path)
+	}
+	return canonical, nil
+}
+
+func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Request) bool, roots ...string) {
+	allowed := normalizeRoots(roots)
+	if len(allowed) == 0 {
+		allowed = configuredRoots()
+	}
 	mux.HandleFunc("/api/folders", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
 			return
@@ -139,16 +230,22 @@ func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Req
 		}
 		path := req.Path
 		if path == "" {
-			var err error
-			path, err = os.UserHomeDir()
-			if err != nil {
+			home, err := os.UserHomeDir()
+			real, rerr := filepath.EvalSymlinks(home)
+			if err == nil && rerr == nil && pathWithinAny(real, allowed) {
+				path = home
+			} else if len(allowed) > 0 {
+				path = allowed[0]
+			} else if err != nil {
 				http.Error(w, "cannot locate home folder: "+err.Error(), http.StatusBadRequest)
 				return
+			} else {
+				path = home
 			}
 		}
-		path, err := filepath.Abs(path)
+		path, err := resolveAllowedPath(path, allowed)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "cannot read folder: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		entries, err := os.ReadDir(path)
@@ -159,16 +256,196 @@ func folderRoutes(mux *http.ServeMux, authed func(http.ResponseWriter, *http.Req
 		listing := folderListing{Path: path, Parent: filepath.Dir(path), Directories: []folderEntry{}}
 		for _, entry := range entries {
 			if entry.IsDir() {
-				listing.Directories = append(listing.Directories, folderEntry{Name: entry.Name(), Path: filepath.Join(path, entry.Name())})
+				child := filepath.Join(path, entry.Name())
+				if _, err := resolveAllowedPath(child, allowed); err == nil {
+					listing.Directories = append(listing.Directories, folderEntry{Name: entry.Name(), Path: child})
+				}
 			}
 		}
 		listing.Repo, err = canonicalRepo(path)
 		if err != nil {
 			listing.GitError = err.Error()
+		} else if realRepo, rerr := filepath.EvalSymlinks(listing.Repo); rerr != nil || !pathWithinAny(realRepo, allowed) {
+			listing.Repo = ""
+			listing.GitError = "repository root is outside the allowed directories"
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(listing)
+	})
+}
+
+const (
+	sessionCookieName  = "sm_session"
+	apiTokenHeader     = "X-SM-Token"
+	serveTokenFileName = "serve-token"
+)
+
+// tokenEqual compares secrets in constant time.
+func tokenEqual(want, got string) bool {
+	if want == "" || got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(want), []byte(got)) == 1
+}
+
+func newServeSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// writeServeToken persists the CLI/TUI API token with private permissions (0600).
+func writeServeToken(root, token string) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(root, serveTokenFileName)
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func readServeToken(root string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(root, serveTokenFileName))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+type serveAuth struct {
+	token   string
+	session string
+}
+
+func (a serveAuth) valid(r *http.Request) bool {
+	if tokenEqual(a.token, r.Header.Get(apiTokenHeader)) {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && tokenEqual(a.session, c.Value) {
+		return true
+	}
+	return false
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return isLoopbackHost(host)
+}
+
+// validateServeAddr refuses to expose the unauthenticated-HTTP local API on a non-loopback
+// interface unless TLS is configured explicitly.
+func validateServeAddr(addr string, tlsEnabled bool) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid serve address %q: %w", addr, err)
+	}
+	if isLoopbackHost(host) {
+		return nil
+	}
+	if !tlsEnabled {
+		return fmt.Errorf("refusing non-loopback bind %q without TLS (set SM_SERVE_TLS_CERT and SM_SERVE_TLS_KEY)", addr)
+	}
+	return nil
+}
+
+func localHosts(addr string) map[string]bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil
+	}
+	return map[string]bool{
+		"127.0.0.1:" + port: true,
+		"localhost:" + port: true,
+		"[::1]:" + port:     true,
+	}
+}
+
+func originAllowed(origin string, hosts map[string]bool, scheme string) bool {
+	if origin == "" {
+		return true
+	}
+	prefix := scheme + "://"
+	return strings.HasPrefix(origin, prefix) && hosts[strings.TrimPrefix(origin, prefix)]
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cache-Control", "no-store")
+}
+
+// indexHandler serves the page and bootstraps a private browser session cookie. The API token
+// itself is never embedded in the page.
+func indexHandler(defaultRepo, provider, sessionToken string, tlsEnabled bool) http.HandlerFunc {
+	repoJSON, _ := json.Marshal(defaultRepo)
+	providerJSON, _ := json.Marshal(provider)
+	page := strings.Replace(string(indexHTML), "__REPO__", string(repoJSON), 1)
+	page = strings.Replace(page, "__AGENT__", string(providerJSON), 1)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: sessionToken, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: tlsEnabled})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(page))
+	}
+}
+
+// serveHandler wraps the serve mux with host/origin/remote checks, auth for every /api/*
+// route, and browser hardening headers.
+func serveHandler(mux http.Handler, addr string, tlsEnabled bool, authorized func(*http.Request) bool) http.Handler {
+	okHost := localHosts(addr)
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	allowRemote := tlsEnabled && !isLoopbackAddr(addr)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if !okHost[r.Host] {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if o := r.Header.Get("Origin"); !originAllowed(o, okHost, scheme) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if !allowRemote && !isLoopbackAddr(r.RemoteAddr) {
+			http.Error(w, "forbidden remote address", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && !authorized(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
 	})
 }
 
@@ -418,14 +695,40 @@ func liveState(steps []runStep) (live string) {
 // token-protected, up to `concurrency` runs at once, each in its own worktree).
 func serve(issue, addr, repo string) error {
 	root := scratchRoot()
+	sweepSandboxTmp()
+	tlsCert, tlsKey := os.Getenv("SM_SERVE_TLS_CERT"), os.Getenv("SM_SERVE_TLS_KEY")
+	if (tlsCert == "") != (tlsKey == "") {
+		return fmt.Errorf("both SM_SERVE_TLS_CERT and SM_SERVE_TLS_KEY are required")
+	}
+	tlsEnabled := tlsCert != "" && tlsKey != ""
+	if err := validateServeAddr(addr, tlsEnabled); err != nil {
+		return err
+	}
 	statsPath, _ := filepath.Abs(statsFile())
-	tok := make([]byte, 16)
-	rand.Read(tok)
-	token := hex.EncodeToString(tok)
+	token, err := newServeSecret()
+	if err != nil {
+		return err
+	}
+	sessionToken, err := newServeSecret()
+	if err != nil {
+		return err
+	}
+	auth := serveAuth{token: token, session: sessionToken}
+	tokenPath, err := writeServeToken(root, token)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tokenPath)
 
 	defaultRepo := ""
 	if repo != "" {
 		defaultRepo, _ = filepath.Abs(repo)
+	}
+	allowedRoots := configuredRoots(defaultRepo)
+	if defaultRepo != "" {
+		if canonical, err := canonicalRepo(defaultRepo); err == nil {
+			allowedRoots = normalizeRoots(append(allowedRoots, canonical))
+		}
 	}
 	self, _ := os.Executable()
 	self = strings.TrimSuffix(self, " (deleted)") // a rebuild replaces the file under a running server; the path still points at the new binary
@@ -439,7 +742,10 @@ func serve(issue, addr, repo string) error {
 		if path == "" {
 			path = defaultRepo
 		}
-		canonical, err := canonicalRepo(path)
+		if path == "" {
+			return nil, fmt.Errorf("repository path is required")
+		}
+		canonical, err := allowedRepo(path, allowedRoots)
 		if err != nil {
 			return nil, err
 		}
@@ -457,14 +763,7 @@ func serve(issue, addr, repo string) error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		repoJSON, _ := json.Marshal(defaultRepo)
-		providerJSON, _ := json.Marshal(settings.Provider)
-		page := strings.Replace(string(indexHTML), "__TOKEN__", token, 1)
-		page = strings.Replace(page, "__REPO__", string(repoJSON), 1)
-		page = strings.Replace(page, "__AGENT__", string(providerJSON), 1)
-		w.Write([]byte(page))
-	})
+	mux.HandleFunc("/", indexHandler(defaultRepo, settings.Provider, sessionToken, tlsEnabled))
 	mux.HandleFunc("/api/graph", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(edges()) })
 	mux.HandleFunc("/api/runs", func(w http.ResponseWriter, r *http.Request) {
 		runs := []runSummary{}
@@ -567,13 +866,13 @@ func serve(issue, addr, repo string) error {
 		w.Write([]byte(cached.data))
 	})
 	authed := func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method != http.MethodPost || r.Header.Get("X-SM-Token") != token {
+		if r.Method != http.MethodPost || !auth.valid(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return false
 		}
 		return true
 	}
-	folderRoutes(mux, authed)
+	folderRoutes(mux, authed, allowedRoots...)
 	ctx, cancel := context.WithCancel(runCtx)
 	defer cancel()
 	var management *manager
@@ -585,7 +884,7 @@ func serve(issue, addr, repo string) error {
 		}
 		go management.watch(ctx)
 	}
-	managementRoutes(mux, management, authed)
+	managementRoutes(mux, management, authed, auth.valid)
 	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
 			return
@@ -742,29 +1041,22 @@ func serve(issue, addr, repo string) error {
 		}
 	})
 
-	// Only the page on this exact host may use the API: a foreign Host header (DNS rebinding)
-	// or a cross-site Origin is refused.
-	_, port, _ := net.SplitHostPort(addr)
-	okHost := map[string]bool{"127.0.0.1:" + port: true, "localhost:" + port: true, "[::1]:" + port: true}
-	guard := func(w http.ResponseWriter, r *http.Request) {
-		if !okHost[r.Host] {
-			http.Error(w, "forbidden host", http.StatusForbidden)
-			return
-		}
-		if o := r.Header.Get("Origin"); o != "" && !okHost[strings.TrimPrefix(strings.TrimPrefix(o, "http://"), "https://")] {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	}
+	// Only the page on this exact host may use the API: a foreign Host header (DNS rebinding),
+	// a cross-site or non-http Origin, a non-loopback peer in local mode and any unauthenticated
+	// /api/* request are refused.
+	guard := serveHandler(mux, addr, tlsEnabled, auth.valid)
 
 	what := "issue " + issue
 	if issue == "" {
 		what = "the newest run under " + root
 	}
 	mode := "can select local repos and start runs from the page"
-	fmt.Fprintf(os.Stderr, "agent-sm: http://%s  (showing %s; %s; stats %s)\n", addr, what, mode, statsPath)
-	server := &http.Server{Addr: addr, Handler: http.HandlerFunc(guard), ReadHeaderTimeout: 10 * time.Second}
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	fmt.Fprintf(os.Stderr, "agent-sm: %s://%s  (showing %s; %s; stats %s; api token file %s)\n", scheme, addr, what, mode, statsPath, tokenPath)
+	server := &http.Server{Addr: addr, Handler: guard, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		runnersMu.Lock()
@@ -777,6 +1069,9 @@ func serve(issue, addr, repo string) error {
 		server.Shutdown(stopCtx)
 	}()
 	defer cancel()
+	if tlsEnabled {
+		return server.ListenAndServeTLS(tlsCert, tlsKey)
+	}
 	return server.ListenAndServe()
 }
 

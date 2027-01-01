@@ -4,8 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>agent-sm</title>
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;500;600;700;800&family=Overpass+Mono:wght@400;500&display=swap">
 <style>
   /* A transit map: states are stations, every run is a line through them. The line takes the
      run's status colour; a run that ends badly stops at a red station. */
@@ -14,8 +12,8 @@
     --live: #4b3fd8; --live-soft: #e4e1fa; --ok: #0e7c5a; --ok-soft: #d9efe6;
     --bad: #c2361c; --bad-soft: #f7e0da; --warn: #a3660a; --warn-soft: #f4e8cf;
     --strip: #121a2c; --strip-ink: #d5dbe8;
-    --sans: "Overpass", system-ui, -apple-system, "Segoe UI", sans-serif;
-    --mono: "Overpass Mono", ui-monospace, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: ui-monospace, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -345,7 +343,6 @@
 </dialog>
 
 <script>
-const TOKEN = "__TOKEN__";
 const BAD_OUT = new Set(["fail", "blocked", "invalid", "split", "escalate"]);
 const ERR_EXIT = new Set(["gave-up", "errored", "escalated"]);
 // split is not an error: the run ended with work left for a follow-up. The stored exit stays "split"; the UI says "more work".
@@ -354,7 +351,8 @@ let DIAGNOSING = new Set(); // runs whose audit is going
 let STATIONS = [], LIMITS = {}, RUNS = [], QUEUE = {}, ISSUES = [], SEL = new Set(), BATCH = new Set();
 let VIEW = "pipeline", PICK = location.hash.slice(1);
 const $ = id => document.getElementById(id);
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const safeURL = u => typeof u === "string" && /^https:\/\//i.test(u) ? u : "";
 const fmt = (n, d = 2) => (n == null ? "-" : Number(n).toFixed(d));
 const int = n => (n == null ? "-" : Number(n).toLocaleString("en-US"));
 const dur = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60);
@@ -404,26 +402,26 @@ function derive(r) {
 function diagram(c) {
   const n = STATIONS.length, X = i => 24 + i * (344 / Math.max(1, n - 1)), Y = 70;
   const end = c.exit === "ready" ? X(n - 1) : X(Math.max(c.far, 0));
-  let s = `<line class="l-base" x1="${X(0)}" x2="${X(n - 1)}" y1="${Y}" y2="${Y}"/>`;
-  if (c.far >= 0) s += `<line class="l-run" x1="${X(0)}" x2="${end}" y1="${Y}" y2="${Y}"/>`;
+  let s = `<line class="l-base" x1="${esc(X(0))}" x2="${esc(X(n - 1))}" y1="${esc(Y)}" y2="${esc(Y)}"/>`;
+  if (c.far >= 0) s += `<line class="l-run" x1="${esc(X(0))}" x2="${esc(end)}" y1="${esc(Y)}" y2="${esc(Y)}"/>`;
   for (const b of c.backs) {
-    const x1 = X(b.fi), x2 = X(b.ti), top = Math.max(-4, Y - 44 - (b.fi - b.ti) * 6), times = b.count > 1 ? " ×" + b.count : "";
-    s += `<g class="arc${b.count > 1 ? " many" : ""}"><title>${b.from} ${b.out} → ${b.to}${times}</title>`
-      + `<path d="M${x1} ${Y - 12} C${x1} ${top}, ${x2} ${top}, ${x2} ${Y - 14}"/>`
-      + `<path class="head" d="M${x2 - 4} ${Y - 19} L${x2} ${Y - 13} L${x2 + 4} ${Y - 19}"/>`
-      + `<text x="${(x1 + x2) / 2}" y="${top + 4}">${b.out}${times}</text></g>`;
+    const x1 = X(b.fi), x2 = X(b.ti), top = Math.max(-4, Y - 44 - (b.fi - b.ti) * 6), times = b.count > 1 ? " ×" + esc(b.count) : "";
+    s += `<g class="arc${b.count > 1 ? " many" : ""}"><title>${esc(b.from)} ${esc(b.out)} → ${esc(b.to)}${times}</title>`
+      + `<path d="M${esc(x1)} ${esc(Y - 12)} C${esc(x1)} ${esc(top)}, ${esc(x2)} ${esc(top)}, ${esc(x2)} ${esc(Y - 14)}"/>`
+      + `<path class="head" d="M${esc(x2 - 4)} ${esc(Y - 19)} L${esc(x2)} ${esc(Y - 13)} L${esc(x2 + 4)} ${esc(Y - 19)}"/>`
+      + `<text x="${esc((x1 + x2) / 2)}" y="${esc(top + 4)}">${esc(b.out)}${times}</text></g>`;
   }
   for (const st of c.stations) {
     const x = X(st.i);
-    s += `<g${st.st === "live" && c.stalled ? ' class="stalled"' : ""}><title>${st.name}</title>`;
-    if (st.st === "todo") s += `<circle class="s-todo" cx="${x}" cy="${Y}" r="5"/>`;
-    if (st.st === "skip") s += `<circle class="s-skip" cx="${x}" cy="${Y}" r="4"/>`;
-    if (st.st === "done") s += `<circle class="s-done" cx="${x}" cy="${Y}" r="7"/>`;
-    if (st.st === "bounce") s += `<circle class="s-bounce" cx="${x}" cy="${Y}" r="7"/>`;
-    if (st.st === "live") s += `<circle class="s-halo" cx="${x}" cy="${Y}" r="14"/><circle class="s-dot" cx="${x}" cy="${Y}" r="9"/>`;
-    if (st.st === "fail") s += `<circle class="s-fail" cx="${x}" cy="${Y}" r="12"/><text class="s-x" x="${x}" y="${Y + 5}">×</text>`;
-    s += `<text class="s-name${st.lit ? " lit" : ""}" x="${x}" y="${Y + 30}">${st.name}</text>`;
-    if (st.count || st.note) s += `<text class="s-note${st.note ? (st.st === "fail" ? " bad" : " warn") : ""}" x="${x}" y="${Y + 45}">${[st.count, st.note].filter(Boolean).join(" · ")}</text>`;
+    s += `<g${st.st === "live" && c.stalled ? ' class="stalled"' : ""}><title>${esc(st.name)}</title>`;
+    if (st.st === "todo") s += `<circle class="s-todo" cx="${esc(x)}" cy="${esc(Y)}" r="5"/>`;
+    if (st.st === "skip") s += `<circle class="s-skip" cx="${esc(x)}" cy="${esc(Y)}" r="4"/>`;
+    if (st.st === "done") s += `<circle class="s-done" cx="${esc(x)}" cy="${esc(Y)}" r="7"/>`;
+    if (st.st === "bounce") s += `<circle class="s-bounce" cx="${esc(x)}" cy="${esc(Y)}" r="7"/>`;
+    if (st.st === "live") s += `<circle class="s-halo" cx="${esc(x)}" cy="${esc(Y)}" r="14"/><circle class="s-dot" cx="${esc(x)}" cy="${esc(Y)}" r="9"/>`;
+    if (st.st === "fail") s += `<circle class="s-fail" cx="${esc(x)}" cy="${esc(Y)}" r="12"/><text class="s-x" x="${esc(x)}" y="${esc(Y + 5)}">×</text>`;
+    s += `<text class="s-name${st.lit ? " lit" : ""}" x="${esc(x)}" y="${esc(Y + 30)}">${esc(st.name)}</text>`;
+    if (st.count || st.note) s += `<text class="s-note${st.note ? (st.st === "fail" ? " bad" : " warn") : ""}" x="${esc(x)}" y="${esc(Y + 45)}">${esc([st.count, st.note].filter(Boolean).join(" · "))}</text>`;
     s += `</g>`;
   }
   return `<svg viewBox="0 0 392 122" role="img" aria-label="${esc(c.status)}: stations ${esc(c.stations.filter(x => x.lit).map(x => x.name).join(", "))}">${s}</svg>`;
@@ -431,16 +429,17 @@ function diagram(c) {
 
 function card(c) {
   const running = (QUEUE.running || []).some(j => String(j.issue) === String(c.issue));
+  const pr = safeURL(c.pr);
   const acts = (running && QUEUE.can_run ? `<button class="btn danger" data-act="stop">Stop</button>` : "")
     + (!running && (c.exit || c.stalled) ? `<button class="btn" data-act="dismiss" title="Move this run's folder to archive/ so the board forgets it">Dismiss</button>` : "")
     + (c.diagnosis ? `<button class="btn" data-act="diagnosis" title="Why this run failed, from its logs">Diagnosis</button>`
       : !running && ((c.exit && c.exit !== "ready" && c.exit !== "split") || c.stalled) ? `<button class="btn" data-act="diagnose" title="Run an audit agent over this run's logs (one paid session, a few minutes)"${DIAGNOSING.has(String(c.issue)) ? " disabled>Diagnosing…" : ">Diagnose"}</button>` : "")
-    + (c.pr ? `<a class="btn primary" href="${esc(c.pr)}" target="_blank" rel="noopener">Open PR</a>` : "");
-  return `<article class="card tone-${c.tone}${String(c.issue) === PICK ? " picked" : ""}" data-n="${esc(c.issue)}">
+    + (pr ? `<a class="btn primary" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">Open PR</a>` : "");
+  return `<article class="card tone-${esc(c.tone)}${String(c.issue) === PICK ? " picked" : ""}" data-n="${esc(c.issue)}">
     <div class="c-top"><span class="c-n">#${esc(c.issue)}</span><span class="pill">${esc(c.status)}</span><span class="c-meta">${esc(c.meta)}</span></div>
     <button class="c-title${c.title ? "" : " none"}" data-act="pick">${esc(c.title || "untitled run")}</button>
     ${VIEW === "errors" ? `<div class="c-line">${diagram(c)}</div>` : ""}
-    ${c.backs.length ? `<div class="chips">${c.backs.map(b => `<span class="chip">${esc(b.from)} ${esc(b.out)} → ${esc(b.to)}${b.count > 1 ? " ×" + b.count : ""}<span>${b.attempt}</span></span>`).join("")}</div>` : ""}
+    ${c.backs.length ? `<div class="chips">${c.backs.map(b => `<span class="chip">${esc(b.from)} ${esc(b.out)} → ${esc(b.to)}${b.count > 1 ? " ×" + esc(b.count) : ""}<span>${esc(b.attempt)}</span></span>`).join("")}</div>` : ""}
     ${c.reason ? `<div class="reason">${esc(c.reason)}</div>` : ""}
     <div class="c-foot"><span class="c-branch">${c.queued ? "" : "sm/issue-" + esc(c.issue)}</span>${acts}</div>
   </article>`;
@@ -465,8 +464,8 @@ function flow(all) {
   const reach = Math.max(-1, ...live.map(c => STATIONS.indexOf(c.live)));
   const queued = all.filter(c => c.queued);
   // shortcut: shows the first 12 issue numbers per station and "+k" for the rest; a station list would be next
-  const tags = (cs, cls, why) => cs.slice(0, 12).map(c => `<button class="f-chip ${cls}${BATCH.has(String(c.issue)) ? " cur" : ""}" data-n="${esc(c.issue)}" title="#${esc(c.issue)} ${esc(c.title || "")} · ${why}">#${esc(c.issue)}</button>`).join("")
-    + (cs.length > 12 ? `<span class="f-chip ${cls}" title="${cs.slice(12).map(c => "#" + c.issue).join(" ")}">+${cs.length - 12}</span>` : "");
+  const tags = (cs, cls, why) => cs.slice(0, 12).map(c => `<button class="f-chip ${esc(cls)}${BATCH.has(String(c.issue)) ? " cur" : ""}" data-n="${esc(c.issue)}" title="#${esc(c.issue)} ${esc(c.title || "")} · ${esc(why)}">#${esc(c.issue)}</button>`).join("")
+    + (cs.length > 12 ? `<span class="f-chip ${esc(cls)}" title="${esc(cs.slice(12).map(c => "#" + c.issue).join(" "))}">+${esc(cs.length - 12)}</span>` : "");
   const items = STATIONS.map((name, i) => {
     const on = live.filter(c => c.live === name);
     const passed = all.filter(c => c.far > i || (c.exit === "ready" && i < n - 1));
@@ -475,15 +474,15 @@ function flow(all) {
     all.forEach(c => c.backs.filter(b => b.fi === i).forEach(b => sent[b.to] = (sent[b.to] || 0) + b.count));
     const chips = (i === 0 ? tags(queued, "idle", "queued") : "") + tags(on, "on", "here now") + tags(failed, "bad", "ended here") + tags(all.filter(c => c.splitAt === name), "warn", "more work: split into follow-ups")
       + (i === n - 1 ? tags(all.filter(c => c.exit === "ready"), "ok", "finished") : "")
-      + Object.entries(sent).map(([to, k]) => `<span class="f-chip back" title="${esc(name)} sent a run back to ${esc(to)} ${k}×">${BACK_ICON}${esc(to)}${k > 1 ? ` ×${k}` : ""}</span>`).join("");
-    const note = [on.length ? `${on.length}× active` : "", failed.length ? `<span class="bad">${failed.length} failed</span>` : ""].filter(Boolean).join(" · ");
+      + Object.entries(sent).map(([to, k]) => `<span class="f-chip back" title="${esc(name)} sent a run back to ${esc(to)} ${esc(k)}×">${BACK_ICON}${esc(to)}${k > 1 ? ` ×${esc(k)}` : ""}</span>`).join("");
+    const note = [on.length ? `${esc(on.length)}× active` : "", failed.length ? `<span class="bad">${esc(failed.length)} failed</span>` : ""].filter(Boolean).join(" · ");
     return `<li><div class="f-chips">${chips}</div>`
       + `<div class="f-stop${i > 0 && i <= reach ? " l-in" : ""}${i < reach ? " l-out" : ""}"><span class="f-node${on.length ? " on" : i <= reach ? " past" : ""}" title="${esc(name)}"></span>`
-      + (i < n - 1 && passed.length ? `<span class="f-pass" title="got past ${esc(name)}: ${passed.map(c => "#" + c.issue).join(" ")}">+${passed.length} →</span>` : "") + `</div>`
+      + (i < n - 1 && passed.length ? `<span class="f-pass" title="got past ${esc(name)}: ${esc(passed.map(c => "#" + c.issue).join(" "))}">+${esc(passed.length)} →</span>` : "") + `</div>`
       + `<span class="f-name${on.length || i <= reach ? " lit" : ""}">${esc(name)}</span><span class="f-note">${note}</span>`
       + `</li>`;
   }).join("");
-  return `<ol style="--n:${n}">${items}</ol>`;
+  return `<ol style="--n:${esc(n)}">${items}</ol>`;
 }
 
 function renderBoard() {
@@ -517,11 +516,11 @@ function renderDetail(data) {
   document.querySelector("#steps tbody").innerHTML = steps.map((e, i) => {
     const unit = e.state === "investigate" ? ((inv[ii++] || {}).unit || "") : "";
     const cls = BAD_OUT.has(e.out) ? "no" : e.out === "more" ? "wait" : "";
-    return `<tr><td class="num sub">${i + 1}</td><td class="st">${esc(e.state)}</td><td>${esc(unit)}</td><td><span class="out ${cls}">${esc(e.out)}</span></td><td class="num">${e.visit}</td><td class="num">$${fmt(e.cost_usd)}</td></tr>`;
+    return `<tr><td class="num sub">${esc(i + 1)}</td><td class="st">${esc(e.state)}</td><td>${esc(unit)}</td><td><span class="out ${esc(cls)}">${esc(e.out)}</span></td><td class="num">${esc(e.visit)}</td><td class="num">$${esc(fmt(e.cost_usd))}</td></tr>`;
   }).join("") || `<tr><td colspan="6" class="sub">no steps yet</td></tr>`;
   document.querySelector("#sessions tbody").innerHTML = stats.map(s => {
     const calls = Object.values(s.tool_calls || {}).reduce((a, b) => a + b, 0), den = s.permission_denials || 0;
-    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${s.turns}</td><td class="num">${fmt((s.duration_ms || 0) / 60000, 1)}</td><td class="num">${calls}</td><td class="num ${den ? "warnnum" : "sub"}">${den}</td><td class="num">${int(s.output_tokens)}</td><td class="num">${int(s.cache_read_tokens)}</td><td class="num">${int(s.cache_creation_tokens)}</td><td class="num">${fmt(s.cost_usd)}</td></tr>`;
+    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt((s.duration_ms || 0) / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
   }).join("") || `<tr><td colspan="11" class="sub">no agent sessions recorded</td></tr>`;
 }
 
@@ -555,7 +554,7 @@ function renderRepo() {
   $("repoPath").textContent = SHOWN || "Choose a folder that is a git repository with a GitHub remote.";
   $("repo").textContent = SHOWN;
   $("recent").innerHTML = store.get("sm-recent", []).map(r =>
-    `<button class="rchip" data-repo="${esc(r)}" title="${esc(r)}" aria-pressed="${r === SHOWN}">${esc(base(r))}</button>`).join("");
+    `<button class="rchip" data-repo="${esc(r)}" title="${esc(r)}" aria-pressed="${esc(r === SHOWN)}">${esc(base(r))}</button>`).join("");
 }
 function setRepo(path) {
   REPO = path; store.set("sm-repo", path);
@@ -598,8 +597,8 @@ function renderIssues() {
     .sort((a, b) => issueRank(a) - issueRank(b) || isBug(b.number) - isBug(a.number)); // stable: newest first within each group
   const hex = c => /^[0-9a-f]{6}$/i.test(c) ? "#" + c : "#8a93a6";
   $("issueList").innerHTML = rows.map(i => `<li><label class="issue${SEL.has(i.number) ? " on" : ""}">
-    <input type="checkbox" data-n="${i.number}" ${SEL.has(i.number) ? "checked" : ""}><span class="inum">#${i.number}</span><span class="ititle">${esc(i.title)}</span>
-    ${i.labels.length || i.subs || i.blocked || i.pr ? `<span class="imeta">${i.labels.map(l => `<span class="tag lbl" style="--c:${hex(l.color)}">${esc(l.name)}</span>`).join("")}${i.subs ? `<span class="tag subs">${i.subsDone}/${i.subs} sub-issues</span>` : ""}${i.blocked ? `<span class="tag blk">blocked by ${i.blocked}</span>` : ""}${i.pr ? `<span class="tag pr" title="${esc(i.pr.url)}">PR #${i.pr.number} open</span>` : ""}</span>` : ""}
+    <input type="checkbox" data-n="${esc(i.number)}" ${SEL.has(i.number) ? "checked" : ""}><span class="inum">#${esc(i.number)}</span><span class="ititle">${esc(i.title)}</span>
+    ${i.labels.length || i.subs || i.blocked || i.pr ? `<span class="imeta">${i.labels.map(l => `<span class="tag lbl" style="--c:${esc(hex(l.color))}">${esc(l.name)}</span>`).join("")}${i.subs ? `<span class="tag subs">${esc(i.subsDone)}/${esc(i.subs)} sub-issues</span>` : ""}${i.blocked ? `<span class="tag blk">blocked by ${esc(i.blocked)}</span>` : ""}${i.pr ? `<span class="tag pr" title="${esc(i.pr.url)}">PR #${esc(i.pr.number)} open</span>` : ""}</span>` : ""}
   </label></li>`).join("")
     || `<li class="none">${!SHOWN ? "Choose a repository first." : ISSUES.length ? "No issue matches the filter." : "This repository has no open issues."}</li>`;
   const shownAll = rows.length && rows.every(i => SEL.has(i.number));
@@ -617,7 +616,7 @@ async function loadIssues(refresh) {
   ISSUES = await r.json(); renderIssues();
 }
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "X-SM-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const r = await fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   if (!r.ok) throw Object.assign(new Error(await r.text()), { status: r.status });
   return r.json();
 }
@@ -631,8 +630,8 @@ function renderQueue(q) {
   }
   QUEUE = q; renderModels(q);
   const parts = [];
-  for (const j of q.running || []) parts.push(`running #${j.issue}` + (j.err ? " (" + j.err + ")" : ""));
-  if (q.queued && q.queued.length) parts.push("queued: " + q.queued.map(j => "#" + j.issue).join(", "));
+  for (const j of q.running || []) parts.push(`running #${esc(j.issue)}` + (j.err ? " (" + esc(j.err) + ")" : ""));
+  if (q.queued && q.queued.length) parts.push("queued: " + q.queued.map(j => "#" + esc(j.issue)).join(", "));
   $("qstate").textContent = parts.join("  |  ") || "idle";
 }
 
@@ -721,14 +720,17 @@ function openDiag(n) {
   $("diag").showModal();
 }
 function showFiled(url, kind) {
-  $("diagFile").textContent = url ? "Open issue" : kind === "bug" ? "Create bug issue" : "Create follow-up issue";
-  $("diagFile").dataset.url = url || ""; $("diagFile").disabled = false;
-  $("diagNote").textContent = url ? "Filed as " + url : "";
+  const raw = url || "", ok = safeURL(raw);
+  $("diagFile").textContent = ok ? "Open issue" : kind === "bug" ? "Create bug issue" : "Create follow-up issue";
+  $("diagFile").dataset.url = ok; $("diagFile").disabled = false;
+  if (raw && !ok) { $("diagFile").disabled = true; $("diagNote").textContent = "Refused non-https issue link"; return; }
+  $("diagNote").textContent = ok ? "Filed as " + ok : "";
 }
 $("diagClose").addEventListener("click", () => $("diag").close());
 $("diagFile").addEventListener("click", async () => {
   const b = $("diagFile");
-  if (b.dataset.url) { window.open(b.dataset.url, "_blank", "noopener"); return; }
+  const link = safeURL(b.dataset.url);
+  if (link) { window.open(link, "_blank", "noopener"); return; }
   b.disabled = true; $("diagNote").textContent = "Creating…";
   try {
     const { url } = await post(withRepo("/api/diagnosis-issue?issue=" + encodeURIComponent(DIAG_N)));
