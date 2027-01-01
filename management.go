@@ -26,12 +26,16 @@ type ManagementConfig struct {
 	Host            string            `json:"host,omitempty"`
 	Repo            string            `json:"repo,omitempty"`
 	WritersDisabled bool              `json:"writers_disabled,omitempty"`
+	MultiHost       bool              `json:"multi_host,omitempty"`
 	Workflows       []string          `json:"workflows,omitempty"`
 	Identities      map[string]string `json:"identities,omitempty"`
 	GitHubAssignee  string            `json:"github_assignee,omitempty"`
 }
 
 func (m ManagementConfig) validate(j JiraConfig) error {
+	if m.MultiHost {
+		return ErrMultiHostDualWrite
+	}
 	if m.Mode == "" {
 		if j.Mode == "service" {
 			return fmt.Errorf("jira service mode requires management.mode=service")
@@ -275,9 +279,30 @@ type trackerAPI interface {
 
 type manager struct {
 	repo, dir, scope string
+	hostID           string
 	profile          Profile
 	api              trackerAPI
+	store            ManagementStore
 	state            managementState
+	opSeq            uint64
+}
+
+func (m *manager) ensureStore() ManagementStore {
+	if m.store == nil {
+		m.store = newFileManagementStore(m.dir)
+	}
+	return m.store
+}
+
+func (m *manager) effectiveHostID() string {
+	if strings.TrimSpace(m.hostID) != "" {
+		return m.hostID
+	}
+	h, err := os.Hostname()
+	if err != nil || strings.TrimSpace(h) == "" {
+		return "local-control-plane"
+	}
+	return h
 }
 
 func contentDigest(v any) string {
@@ -319,84 +344,54 @@ func newManager(ctx context.Context, repo string, p Profile) (*manager, error) {
 		return nil, fmt.Errorf("checkout GitHub identity does not match configured management scope")
 	}
 	scope := u.String() + "|" + p.Jira.Site + "|" + p.Jira.Project
+	dir := filepath.Join(scratchRoot(), "management", contentDigest(u.String()))
 	m := &manager{repo: repo, scope: scope, profile: p,
-		dir: filepath.Join(scratchRoot(), "management", contentDigest(u.String())),
-		api: &remoteTrackers{repo: repo, profile: p}}
+		dir:   dir,
+		store: newFileManagementStore(dir),
+		api:   &remoteTrackers{repo: repo, profile: p}}
 	return m, nil
 }
 
 func (m *manager) locked(ctx context.Context, f func() error) error {
-	if err := os.MkdirAll(m.dir, 0700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(filepath.Join(m.dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	for {
-		if err = lockFile(lock); err == nil {
-			break
-		}
-		if !isLockHeld(err) {
+	store := m.ensureStore()
+	return store.WithLock(ctx, func() error {
+		state, err := store.Load(ctx, m.scope)
+		if err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		m.state = state
+		return f()
+	})
+}
+
+func (m *manager) lockedFenced(ctx context.Context, token uint64, f func() error) error {
+	store := m.ensureStore()
+	return store.WithFencedLock(ctx, token, func() error {
+		state, err := store.Load(ctx, m.scope)
+		if err != nil {
+			return err
 		}
-	}
-	defer unlockFile(lock)
-	m.state = managementState{Scope: m.scope, Previews: map[string]*Preview{}, Items: map[string]*ManagedItem{}, Ops: map[string]*managementOp{}}
-	b, err := os.ReadFile(filepath.Join(m.dir, "state.json"))
-	if err == nil {
-		if err = decodeStrict(b, &m.state); err != nil {
-			return fmt.Errorf("invalid management journal: %w", err)
-		}
-		if m.state.Scope != m.scope || m.state.Previews == nil || m.state.Items == nil || m.state.Ops == nil {
-			return fmt.Errorf("incomplete management journal")
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	return f()
+		m.state = state
+		return f()
+	})
 }
 
 func (m *manager) save() error {
-	// shortcut: rewrite the complete journal; compact history when management state becomes large.
-	b, err := json.MarshalIndent(m.state, "", "  ")
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(m.dir, ".state-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if err = os.Rename(f.Name(), filepath.Join(m.dir, "state.json")); err != nil {
-		return err
-	}
-	return fsyncDir(m.dir)
+	return m.ensureStore().SaveSnapshot(context.Background(), m.state)
 }
 
 func (m *manager) op(ctx context.Context, id string, create bool, run func(bool) (any, error)) error {
+	store := m.ensureStore()
 	old := m.state.Ops[id]
 	if old != nil && old.State == "done" {
 		return nil
 	}
 	attempted := old != nil
 	m.state.Ops[id] = &managementOp{State: "pending"}
+	m.opSeq++
+	if err := store.AppendOp(context.Background(), ManagementLogEntry{Seq: m.opSeq, Kind: "op-pending", OpID: id}); err != nil {
+		return err
+	}
 	if err := m.save(); err != nil {
 		return err
 	}
@@ -406,6 +401,10 @@ func (m *manager) op(ctx context.Context, id string, create bool, run func(bool)
 	result, err := run(create && attempted)
 	if err != nil {
 		m.state.Error = id + ": " + err.Error()
+		m.opSeq++
+		if payload, merr := json.Marshal(m.state.Error); merr == nil {
+			_ = store.AppendOp(ctx, ManagementLogEntry{Seq: m.opSeq, Kind: "op-error", OpID: id, Payload: payload})
+		}
 		if saveErr := m.save(); saveErr != nil {
 			return fmt.Errorf("%v; persist failure: %w", err, saveErr)
 		}
@@ -416,6 +415,10 @@ func (m *manager) op(ctx context.Context, id string, create bool, run func(bool)
 		return err
 	}
 	m.state.Ops[id] = &managementOp{State: "done", Result: b}
+	m.opSeq++
+	if err := store.AppendOp(ctx, ManagementLogEntry{Seq: m.opSeq, Kind: "op-done", OpID: id, Payload: b}); err != nil {
+		return err
+	}
 	return m.save()
 }
 
