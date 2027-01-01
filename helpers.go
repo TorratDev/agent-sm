@@ -185,7 +185,11 @@ func nextIssueRefBranch(ctx context.Context, p Profile, repo string, ref IssueRe
 func checkRunBranch(r *Run) error {
 	c := r.Ctx
 	ref := c.EffectiveIssueRef()
-	if ref.Provider == "github" || ref.IsZero() {
+	if c.IsRevision {
+		if strings.TrimSpace(c.Branch) == "" {
+			return fmt.Errorf("missing revision branch for issue %d", c.Issue)
+		}
+	} else if ref.Provider == "github" || ref.IsZero() {
 		match := issueBranchRe.FindStringSubmatch(c.Branch)
 		if match == nil || match[1] != strconv.Itoa(c.Issue) {
 			return fmt.Errorf("invalid run branch %q for issue %d", c.Branch, c.Issue)

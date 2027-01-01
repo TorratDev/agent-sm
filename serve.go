@@ -1272,6 +1272,93 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		snap["notes"] = notes
 		json.NewEncoder(w).Encode(snap)
 	})
+	mux.HandleFunc("/api/revise", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			RunID            string            `json:"run_id,omitempty"`
+			Repo             string            `json:"repo,omitempty"`
+			Issue            int               `json:"issue,omitempty"`
+			PR               string            `json:"pr,omitempty"`
+			Worktree         string            `json:"worktree,omitempty"`
+			Note             string            `json:"note"`
+			AllowScopeChange bool              `json:"allow_scope_change,omitempty"`
+			Publish          string            `json:"publish,omitempty"`
+			Budget           string            `json:"budget,omitempty"`
+			Models           map[string]string `json:"models,omitempty"`
+			Provider         string            `json:"provider,omitempty"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF ||
+			strings.TrimSpace(req.Note) == "" ||
+			(req.Publish != "" && req.Publish != levelPR) ||
+			(req.Budget != "" && !budgetRe.MatchString(req.Budget)) {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		loc, err := locateRun(LocateRunQuery{
+			ScratchRoot: root,
+			RunID:       req.RunID,
+			Repo:        req.Repo,
+			Issue:       req.Issue,
+			PR:          req.PR,
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		if rs, _ := readRun(loc.ScratchDir, time.Now()); rs.Exit == "" && !rs.Stalled {
+			http.Error(w, "run is still going; stop it first", http.StatusConflict)
+			return
+		}
+		repoPath := req.Repo
+		if repoPath == "" {
+			repoPath = loc.Record.Repo
+		}
+		run, err := runnerFor(repoPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		profile, err := queuedProfile(runRequest{
+			Repo:     run.repo,
+			Publish:  req.Publish,
+			Budget:   req.Budget,
+			Models:   req.Models,
+			Provider: req.Provider,
+		}, baseProfile)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		run.Enqueue([]Job{{
+			RunID:            loc.ID,
+			Attempt:          loc.ID.Attempt,
+			Issue:            loc.ID.Issue,
+			Repo:             run.repo,
+			Publish:          req.Publish,
+			Budget:           req.Budget,
+			Models:           req.Models,
+			Provider:         profile.Provider,
+			Profile:          &profile,
+			Worktree:         req.Worktree,
+			Branch:           loc.Record.Branch,
+			Base:             loc.Record.Base,
+			IsRevision:       true,
+			RevisionNote:     strings.TrimSpace(req.Note),
+			AllowScopeChange: req.AllowScopeChange,
+			PR:               req.PR,
+		}})
+		snap := queueSnapshot(run, profile)
+		snap["run_id"] = loc.ID.String()
+		json.NewEncoder(w).Encode(snap)
+	})
 	mux.HandleFunc("/api/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
 			return

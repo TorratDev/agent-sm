@@ -410,6 +410,20 @@
   <div class="acts"><span class="note" id="diagNote"></span><button class="btn" id="diagClose">Close</button><button class="btn primary" id="diagFile"></button></div>
 </dialog>
 
+<dialog id="reviseDialog" aria-labelledby="reviseTitle">
+  <h2 id="reviseTitle">Revise run</h2>
+  <div class="note" id="reviseMeta"></div>
+  <h3>Current diff</h3>
+  <pre class="inspect-pre" id="reviseDiff" style="max-height:220px;margin:8px 0"></pre>
+  <h3>Human nitpick / directive</h3>
+  <textarea id="reviseNote" rows="4" style="width:100%;font:inherit" placeholder="Describe the targeted change or nitpick..."></textarea>
+  <div style="display:flex;gap:12px;align-items:center;margin:8px 0;flex-wrap:wrap">
+    <label><input type="checkbox" id="reviseScope"> Allow scope change</label>
+    <label>Publish: <select id="revisePublish"><option value="">Local staged</option><option value="pr">Update PR</option></select></label>
+  </div>
+  <div class="acts"><span class="note" id="reviseErr"></span><button class="btn" id="reviseClose">Cancel</button><button class="btn primary" id="reviseSubmit">Start revision</button></div>
+</dialog>
+
 <script>
 const BAD_OUT = new Set(["fail", "blocked", "invalid", "split", "escalate"]);
 const ERR_EXIT = new Set(["gave-up", "errored", "escalated"]);
@@ -509,6 +523,7 @@ function card(c) {
   const pr = safeURL(c.pr);
   const acts = (running && QUEUE.can_run ? `<button class="btn danger" data-act="stop">Stop</button>` : "")
     + (!running && (c.exit || c.stalled) ? `<button class="btn" data-act="dismiss" title="Move this run's folder to archive/ so the board forgets it">Dismiss</button>` : "")
+    + (!running && (c.exit === "ready" || c.exit === "gave-up" || c.exit === "escalated" || c.stalled) ? `<button class="btn" data-act="revise" title="Supply human nitpicks and iterate in place on this branch or PR">Revise</button>` : "")
     + (c.diagnosis ? `<button class="btn" data-act="diagnosis" title="Why this run failed, from its logs">Diagnosis</button>`
       : !running && ((c.exit && c.exit !== "ready" && c.exit !== "split") || c.stalled) ? `<button class="btn" data-act="diagnose" title="Run an audit agent over this run's logs (one paid session, a few minutes)"${DIAGNOSING.has(key) ? " disabled>Diagnosing…" : ">Diagnose"}</button>` : "")
     + (pr ? `<a class="btn primary" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">Open PR</a>` : "");
@@ -840,8 +855,62 @@ $("grid").addEventListener("click", async e => {
     try { await post("/api/dismiss?" + runQuery(key, art.dataset.n)); if (PICK === key) pick(""); tick(); } catch (err) { alert("cannot dismiss: " + err.message); }
     return;
   }
+  if (e.target.closest("[data-act=revise]")) {
+    openRevise(key, art.dataset.n);
+    return;
+  }
   pick(key === PICK ? "" : key);
 });
+let REVISE_TARGET = null;
+async function openRevise(key, issue) {
+  const r = RUNS.find(x => runKey(x) === String(key)) || RUNS.find(x => String(x.issue) === String(issue)) || {};
+  REVISE_TARGET = { run_id: r.run_id || "", issue: Number(r.issue || issue), repo: r.repo || REPO || "" };
+  $("reviseTitle").textContent = `Revise #${REVISE_TARGET.issue}`;
+  $("reviseMeta").textContent = r.pr ? `PR: ${r.pr}` : "Local staged branch";
+  $("reviseNote").value = "";
+  $("reviseScope").checked = false;
+  $("revisePublish").value = r.pr ? "pr" : "";
+  $("reviseErr").textContent = "";
+  $("reviseDiff").textContent = "Loading diff…";
+  $("reviseDialog").showModal();
+  if (REVISE_TARGET.run_id) {
+    try {
+      const res = await fetch(`/api/v1/runs/${encodeURIComponent(REVISE_TARGET.run_id)}/diff`, { headers: AUTH ? { Authorization: "Bearer " + AUTH } : {} });
+      if (res.ok) {
+        const d = await res.json();
+        $("reviseDiff").textContent = d.diff || "(empty diff)";
+      } else {
+        $("reviseDiff").textContent = "(diff unavailable)";
+      }
+    } catch { $("reviseDiff").textContent = "(diff unavailable)"; }
+  } else {
+    $("reviseDiff").textContent = "(no run_id for diff preview)";
+  }
+}
+$("reviseClose").onclick = () => $("reviseDialog").close();
+$("reviseSubmit").onclick = async () => {
+  if (!REVISE_TARGET) return;
+  const note = $("reviseNote").value.trim();
+  if (!note) { $("reviseErr").textContent = "Note is required"; return; }
+  $("reviseSubmit").disabled = true;
+  $("reviseErr").textContent = "";
+  try {
+    await post("/api/revise", {
+      run_id: REVISE_TARGET.run_id || undefined,
+      repo: REVISE_TARGET.repo || undefined,
+      issue: REVISE_TARGET.issue,
+      note,
+      allow_scope_change: $("reviseScope").checked,
+      publish: $("revisePublish").value
+    });
+    $("reviseDialog").close();
+    tick();
+  } catch (err) {
+    $("reviseErr").textContent = err.message;
+  } finally {
+    $("reviseSubmit").disabled = false;
+  }
+};
 // The diagnosis popup: what the auditor found, and a button to file it as a bug or a follow-up.
 let DIAG_KEY = "";
 function openDiag(key) {

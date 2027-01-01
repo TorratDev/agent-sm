@@ -13,33 +13,47 @@ const (
 	runRecordFile          = "run.json"
 )
 
+// HumanAnnotation records an append-only human directive supplied during a revision.
+type HumanAnnotation struct {
+	ID               string `json:"id"`
+	Text             string `json:"text"`
+	Source           string `json:"source,omitempty"`
+	CreatedAt        string `json:"created_at"`
+	AllowScopeChange bool   `json:"allow_scope_change,omitempty"`
+}
+
 // RunRecord is the versioned, atomic metadata persisted beside a run in run.json.
 type RunRecord struct {
-	SchemaVersion int            `json:"schema_version"`
-	RunID         string         `json:"run_id"`
-	Attempt       int            `json:"attempt"`
-	Repo          string         `json:"repo"`
-	Issue         int            `json:"issue,omitempty"`
-	IssueRef      IssueRef       `json:"issue_ref,omitzero"`
-	Branch        string         `json:"branch,omitempty"`
-	Base          string         `json:"base,omitempty"`
-	BaseSHA       string         `json:"base_sha,omitempty"`
-	CandidateTree string         `json:"candidate_tree,omitempty"`
-	ReviewedTree  string         `json:"reviewed_tree,omitempty"`
-	DiffArtifact  string         `json:"diff_artifact,omitempty"`
-	DiffHash      string         `json:"diff_hash,omitempty"`
-	PR            string         `json:"pr,omitempty"`
-	PRHead        string         `json:"pr_head,omitempty"`
-	CommitSHA     string          `json:"commit_sha,omitempty"`
-	FollowUps     []string        `json:"follow_ups,omitempty"`
-	Visits        map[string]int  `json:"visits,omitempty"`
-	Rounds        int             `json:"rounds"`
-	Reviewers     []ReviewOutcome `json:"reviewers,omitempty"`
-	ReviewVerdict string          `json:"review_verdict,omitempty"`
-	ReviewQuorum  int             `json:"review_quorum,omitempty"`
-	ReviewNits    []ReviewFinding `json:"review_nits,omitempty"`
-	Reconcile     *ReviewOutcome  `json:"reconcile,omitempty"`
-	Annotations   map[string]any  `json:"annotations,omitempty"`
+	SchemaVersion     int               `json:"schema_version"`
+	RunID             string            `json:"run_id"`
+	Attempt           int               `json:"attempt"`
+	Repo              string            `json:"repo"`
+	Issue             int               `json:"issue,omitempty"`
+	IssueRef          IssueRef          `json:"issue_ref,omitzero"`
+	Branch            string            `json:"branch,omitempty"`
+	Base              string            `json:"base,omitempty"`
+	BaseRefName       string            `json:"base_ref_name,omitempty"`
+	BaseSHA           string            `json:"base_sha,omitempty"`
+	CandidateTree     string            `json:"candidate_tree,omitempty"`
+	ReviewedTree      string            `json:"reviewed_tree,omitempty"`
+	DiffArtifact      string            `json:"diff_artifact,omitempty"`
+	DiffHash          string            `json:"diff_hash,omitempty"`
+	PR                string            `json:"pr,omitempty"`
+	PRHead            string            `json:"pr_head,omitempty"`
+	CommitSHA         string            `json:"commit_sha,omitempty"`
+	FollowUps         []string          `json:"follow_ups,omitempty"`
+	Visits            map[string]int    `json:"visits,omitempty"`
+	Rounds            int               `json:"rounds"`
+	RevisionCount     int               `json:"revision_count,omitempty"`
+	HistoricalCost    float64           `json:"historical_cost,omitempty"`
+	HistoricalUnknown int               `json:"historical_unknown,omitempty"`
+	Reviewers         []ReviewOutcome   `json:"reviewers,omitempty"`
+	ReviewVerdict     string            `json:"review_verdict,omitempty"`
+	ReviewQuorum      int               `json:"review_quorum,omitempty"`
+	ReviewNits        []ReviewFinding   `json:"review_nits,omitempty"`
+	Reconcile         *ReviewOutcome    `json:"reconcile,omitempty"`
+	HumanAnnotations  []HumanAnnotation `json:"human_annotations,omitempty"`
+	Annotations       map[string]any    `json:"annotations,omitempty"`
 }
 
 // EffectiveIssueRef returns the canonical IssueRef for rec, falling back to GitHub integer Issue.

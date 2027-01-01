@@ -334,10 +334,15 @@ type Ctx struct {
 	JiraKey         string
 	Proposal        *WorkPlan
 	ManagementError string
-	Comments        string
-	ReviewOutcomes  []ReviewOutcome `json:"review_outcomes,omitempty"`
-	ReviewNits      []ReviewFinding `json:"review_nits,omitempty"`
-	ReviewVerdict   string          `json:"review_verdict,omitempty"`
+	Comments         string
+	IsRevision       bool            `json:"is_revision,omitempty"`
+	AllowScopeChange bool            `json:"allow_scope_change,omitempty"`
+	BaseRefName      string          `json:"base_ref_name,omitempty"`
+	PriorCost        float64         `json:"prior_cost,omitempty"`
+	PriorCostUnknown int             `json:"prior_cost_unknown,omitempty"`
+	ReviewOutcomes   []ReviewOutcome `json:"review_outcomes,omitempty"`
+	ReviewNits       []ReviewFinding `json:"review_nits,omitempty"`
+	ReviewVerdict    string          `json:"review_verdict,omitempty"`
 }
 
 // EffectiveIssueRef returns the canonical IssueRef for c, falling back to GitHub integer Issue.
@@ -692,7 +697,17 @@ func plan(r *Run) Out {
 	var res planResult
 	extra := ""
 	untrusted := map[string]string{}
-	if r.Rounds > 0 {
+	if c.IsRevision {
+		extra = " Revision plan: the work is already in the working tree on branch " + c.Branch +
+			". Update objective, points, and files as needed to address the human directives in the human_notes slot. " +
+			"Keep existing PR files in files and add any new files needed."
+		if notes := formatHumanNotes(r); notes != "" {
+			untrusted["human_notes"] = notes
+		}
+		if len(c.Files) > 0 {
+			extra += " Current files: " + strings.Join(c.Files, ", ") + "."
+		}
+	} else if r.Rounds > 0 {
 		extra = " Re-plan: the executor stopped as blocked, and its work is in the working tree. Fix the task so it can finish " +
 			"(for example add the files it needs); return blocked if it cannot. See the summary slot for its report."
 		untrusted["summary"] = c.Summary
@@ -712,13 +727,20 @@ func plan(r *Run) Out {
 		r.Event(map[string]any{"event": event, "err": err.Error()})
 		return Invalid
 	}
-	if r.Rounds > 0 { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
+	if r.Rounds > 0 && !c.IsRevision { // a re-plan starts fresh: findings, handoffs and old revise notes are stale
 		c.UnitIdx, c.BlockedUnits = 0, 0
 		c.CompletedUnits = nil
 		c.Feedback = "your last session stopped as blocked and the task was re-planned. Its report:\n" + c.Summary
 		c.Evidence, c.Handoff, c.LastRevise = "", "", ""
 	}
-	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = res.Objective, res.Points, res.PointsDerived, res.Files, res.Verification, res.Units
+	files := res.Files
+	if c.IsRevision && len(c.Files) > 0 {
+		combined := make([]string, 0, len(c.Files)+len(res.Files))
+		combined = append(combined, c.Files...)
+		combined = append(combined, res.Files...)
+		files = dedupeStringsKeepOrder(combined)
+	}
+	c.Objective, c.Points, c.PointsDerived, c.Files, c.Verification, c.Units = res.Objective, res.Points, res.PointsDerived, files, res.Verification, res.Units
 	c.Proposal = res.IssuePlan
 	_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
 	switch {
@@ -1008,7 +1030,15 @@ func execute(r *Run) Out {
 		"evidence": c.Evidence,
 		"feedback": c.Feedback,
 	}
-	if c.Feedback != "" {
+	if notes := formatHumanNotes(r); notes != "" {
+		untrusted["human_notes"] = notes
+	}
+	if c.IsRevision {
+		extra += "\n\nRevise: the work is already in the working tree. Address all human directives in the human_notes slot."
+		if c.Feedback != "" {
+			extra += " Also make every change listed in the feedback slot."
+		}
+	} else if c.Feedback != "" {
 		extra += "\n\nRevise: the work is already in the working tree. Make every change listed in the feedback slot."
 	}
 	if o := agentPrompt(r, Execute, dispatchInput(r, Execute, extra, untrusted), &res); o != Ok {
@@ -1203,9 +1233,31 @@ func check(r *Run) Out {
 		clearPins()
 		return Fail
 	}
+	candidate, err := r.Sh(c.Repo, "git", "write-tree")
+	candidate = strings.TrimSpace(candidate)
+	if err != nil || candidate == "" {
+		c.Feedback = "cannot record staged candidate: " + tail(candidate, 500)
+		clearPins()
+		return Fail
+	}
+	var mergeBase string
+	if c.IsRevision {
+		var mbErr error
+		mergeBase, mbErr = revisionMergeBase(r)
+		if mbErr != nil {
+			c.Feedback = "cannot resolve PR base for revision scope gate: " + mbErr.Error()
+			clearPins()
+			return Fail
+		}
+	}
 	// The scope gate: a diff outside the planned files never reaches review. --no-renames
 	// reports a rename as a delete plus an add, so both the old and new path are checked.
-	names, err := gitOutput(c.Repo, "diff", "--cached", "--name-status", "--no-renames", "-z")
+	var names string
+	if c.IsRevision {
+		names, err = gitOutput(c.Repo, "diff", "--name-status", "--no-renames", "-z", mergeBase, candidate)
+	} else {
+		names, err = gitOutput(c.Repo, "diff", "--cached", "--name-status", "--no-renames", "-z")
+	}
 	if err != nil {
 		c.Feedback = "cannot read staged paths: " + tail(names, 500)
 		clearPins()
@@ -1232,7 +1284,11 @@ func check(r *Run) Out {
 		}
 	}
 	if len(bad) > 0 {
-		c.Feedback = "files outside the task's list (" + strings.Join(c.Files, ", ") + "): " + strings.Join(bad, ", ") + ". Revert them."
+		hint := "Revert them."
+		if c.IsRevision && !c.AllowScopeChange {
+			hint = "Revert them or re-run with --allow-scope-change (or a revision plan) to widen Files."
+		}
+		c.Feedback = "files outside the task's list (" + strings.Join(c.Files, ", ") + "): " + strings.Join(bad, ", ") + ". " + hint
 		clearPins()
 		return Fail
 	}
@@ -1245,13 +1301,6 @@ func check(r *Run) Out {
 	headBefore = strings.TrimSpace(headBefore)
 	branchBefore, _ := r.Sh(c.Repo, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	branchBefore = strings.TrimSpace(branchBefore)
-	candidate, err := r.Sh(c.Repo, "git", "write-tree")
-	candidate = strings.TrimSpace(candidate)
-	if err != nil || candidate == "" {
-		c.Feedback = "cannot record staged candidate: " + tail(candidate, 500)
-		clearPins()
-		return Fail
-	}
 	_ = r.UpdateRecord(func(rec *RunRecord) {
 		rec.CandidateTree = candidate
 		rec.ReviewedTree = ""
@@ -1286,8 +1335,14 @@ func check(r *Run) Out {
 		clearPins()
 		return Fail
 	}
-	diff, _ := r.Sh(c.Repo, "git", "diff", "--cached")
-	stat, _ := r.Sh(c.Repo, "git", "diff", "--cached", "--stat")
+	var diff, stat string
+	if c.IsRevision && mergeBase != "" {
+		diff, _ = r.Sh(c.Repo, "git", "diff", mergeBase, candidate)
+		stat, _ = r.Sh(c.Repo, "git", "diff", "--stat", mergeBase, candidate)
+	} else {
+		diff, _ = r.Sh(c.Repo, "git", "diff", "--cached")
+		stat, _ = r.Sh(c.Repo, "git", "diff", "--cached", "--stat")
+	}
 	diffHash := sha256Hex([]byte(diff))
 	diffArtifact := ""
 	if len(diff) <= maxDiff {
@@ -1539,6 +1594,13 @@ func runMain(sb SandboxConfig) {
 	}
 	if len(args) > 0 && args[0] == "capture" {
 		if err := captureCLI(rootCtx, prof, args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) >= 1 && args[0] == "revise" {
+		if err := reviseCLI(rootCtx, prof, sb, args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

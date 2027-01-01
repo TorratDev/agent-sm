@@ -46,6 +46,7 @@ var slotOrder = []promptSlot{
 	{name: "comments", cap: 20000},
 	{name: "evidence", cap: 20000},
 	{name: "feedback", cap: 20000},
+	{name: "human_notes", cap: 20000},
 	{name: "check", cap: 8000},
 	{name: "diff", cap: maxDiff},
 	{name: "summary", cap: 20000},

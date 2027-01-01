@@ -34,8 +34,12 @@ type Job struct {
 	Provider   string            `json:"provider,omitempty"`
 	Base       string            `json:"base,omitempty"`
 	Branch     string            `json:"branch,omitempty"`
-	Profile    *Profile          `json:"-"`
-	Management string            `json:"management,omitempty"`
+	Profile          *Profile `json:"-"`
+	Management       string   `json:"management,omitempty"`
+	IsRevision       bool     `json:"is_revision,omitempty"`
+	RevisionNote     string   `json:"revision_note,omitempty"`
+	AllowScopeChange bool     `json:"allow_scope_change,omitempty"`
+	PR               string   `json:"pr,omitempty"`
 }
 
 // EffectiveIssueRef returns the canonical IssueRef for j, falling back to GitHub integer Issue.
@@ -411,6 +415,88 @@ func (r *Runner) runOne(j *Job) {
 	p := r.effectiveProfile()
 	if j.Profile != nil {
 		p = *j.Profile
+	}
+	if j.IsRevision {
+		scratch := j.scratch()
+		if err := os.MkdirAll(scratch, privateDirMode); err != nil {
+			r.set(func() { j.Err = err.Error() })
+			return
+		}
+		eventsPath := filepath.Join(scratch, "events.jsonl")
+		logf, err := os.OpenFile(filepath.Join(scratch, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			r.set(func() { j.Err = err.Error() })
+			return
+		}
+		defer logf.Close()
+		args := []string{"revise", r.repo, strconv.Itoa(j.Issue), "--note", j.RevisionNote}
+		if j.RunID.Validate() == nil {
+			args = append(args, "--run", j.RunID.String())
+		}
+		if j.Worktree != "" {
+			args = append(args, "--worktree", j.Worktree)
+		}
+		if j.PR != "" {
+			args = append(args, "--pr", j.PR)
+		}
+		if j.AllowScopeChange {
+			args = append(args, "--allow-scope-change")
+		}
+		cmd := exec.Command(r.self, args...)
+		cmd.Env = childEnv(j, r.stats, r.effectiveProfile())
+		cmd.Stdout, cmd.Stderr = logf, logf
+		setProcessGroup(cmd)
+		r.mu.Lock()
+		if r.stopped[j] {
+			j.Exit = "stopped"
+			r.mu.Unlock()
+			return
+		}
+		err = cmd.Start()
+		if err != nil {
+			j.Err = err.Error()
+		} else if r.cmds != nil {
+			r.cmds[j] = cmd
+		}
+		r.mu.Unlock()
+		if err != nil {
+			return
+		}
+		cmd.Wait()
+		exit := "died"
+		diagnostic := ""
+		for _, l := range readLines(eventsPath, 1<<20) {
+			var e struct {
+				Exit, Management string
+				ManagementError  string `json:"management_error"`
+				Err              string
+				Issue            int
+			}
+			if !json_unmarshal(l, &e) {
+				continue
+			}
+			if e.Err != "" {
+				diagnostic = e.Err
+				if e.Issue > 0 {
+					diagnostic += fmt.Sprintf(" (#%d)", e.Issue)
+				}
+			}
+			if e.Exit != "" {
+				exit = e.Exit
+			}
+			if e.ManagementError != "" {
+				r.set(func() { j.Management = e.ManagementError })
+			} else if e.Management != "" {
+				r.set(func() { j.Management = e.Management })
+			}
+		}
+		r.set(func() {
+			j.Exit = exit
+			if j.Err == "" && (exit == "died" || exit == string(Errored)) {
+				j.Err = diagnostic
+			}
+		})
+		return
 	}
 	ctx := r.effectiveRoot()
 	out, err := shWithProfile(p, ctx, r.repo, "gh", "issue", "view", strconv.Itoa(j.Issue), "--json", "body")
