@@ -339,8 +339,10 @@
       <div class="panel tablewrap"><table id="steps"><thead><tr><th class="num">#</th><th>state</th><th>unit</th><th>result</th><th class="num">visit</th><th class="num">time</th><th class="num">run cost</th></tr></thead><tbody></tbody></table></div>
       <h3>Phases</h3>
       <div class="panel tablewrap"><table id="phases"><thead><tr><th>phase</th><th>parent</th><th>model</th><th class="num">time</th><th>result</th></tr></thead><tbody></tbody></table></div>
+      <h3>Review panel</h3>
+      <div id="reviewpanel" class="panel" style="padding:10px 12px;margin-bottom:12px" hidden></div>
       <h3>Agent sessions</h3>
-      <div class="panel tablewrap"><table id="sessions"><thead><tr><th>state</th><th>unit</th><th>ok</th><th class="num">turns</th><th class="num">min</th><th class="num">tool calls</th><th class="num">denied</th><th class="num">output tok</th><th class="num">cache read</th><th class="num">cache write</th><th class="num">cache hit</th><th class="num">tok/s</th><th class="num">$</th></tr></thead><tbody></tbody></table></div>
+      <div class="panel tablewrap"><table id="sessions"><thead><tr><th>state</th><th>reviewer</th><th>lens</th><th class="num">round</th><th>verdict</th><th>unit</th><th>ok</th><th class="num">turns</th><th class="num">min</th><th class="num">tool calls</th><th class="num">denied</th><th class="num">output tok</th><th class="num">cache read</th><th class="num">cache write</th><th class="num">cache hit</th><th class="num">tok/s</th><th class="num">$</th></tr></thead><tbody></tbody></table></div>
     </section>
   </section>
 
@@ -638,8 +640,22 @@ function renderDetail(data) {
     const cachePct = cDenom > 0 ? `${fmt((cRead * 100) / cDenom, 1)}%` : "-";
     const durMs = Number(s.duration_ms || 0), outTok = Number(s.output_tokens || 0);
     const tokSec = durMs > 0 && outTok > 0 ? fmt(outTok / (durMs / 1000), 1) : "-";
-    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt(durMs / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(cachePct)}</td><td class="num">${esc(tokSec)}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
-  }).join("") || `<tr><td colspan="13" class="sub">no agent sessions recorded</td></tr>`;
+    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.reviewer || "-")}</td><td>${esc(s.lens || "-")}</td><td class="num">${s.round ? esc(s.round) : "-"}</td><td>${esc(s.verdict || "-")}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt(durMs / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(cachePct)}</td><td class="num">${esc(tokSec)}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
+  }).join("") || `<tr><td colspan="17" class="sub">no agent sessions recorded</td></tr>`;
+  const runCard = STATE?.runs?.find(r => String(r.issue) === String(PICK));
+  const rpEl = $("reviewpanel");
+  if (runCard && ((runCard.reviewers && runCard.reviewers.length) || (runCard.review_nits && runCard.review_nits.length))) {
+    rpEl.hidden = false;
+    const rows = (runCard.reviewers || []).map(rv => {
+      const blockers = (rv.findings || []).map(f => `<li><code>${esc(f.path)}:${esc(f.line)}</code> ${esc(f.problem)} — ${esc(f.fix)}</li>`).join("");
+      return `<div style="margin-bottom:6px"><strong>${esc(rv.reviewer)}</strong> (${esc(rv.lens || "default")}, ${esc(rv.model)}, round ${esc(rv.round || 0)}): <span class="out ${rv.verdict === "PASS" ? "" : "no"}">${esc(rv.verdict)}</span> · $${esc(fmt(rv.cost_usd || 0))}${blockers ? `<ul>${blockers}</ul>` : ""}</div>`;
+    }).join("");
+    const nits = (runCard.review_nits || []).map(n => `<li><code>${esc(n.path)}:${esc(n.line)}</code> ${esc(n.problem)} — ${esc(n.fix)}</li>`).join("");
+    rpEl.innerHTML = `${runCard.review_verdict ? `<div style="margin-bottom:6px">Final verdict: <strong>${esc(runCard.review_verdict)}</strong></div>` : ""}${rows}${nits ? `<div style="margin-top:8px"><strong>Nits</strong><ul>${nits}</ul></div>` : ""}`;
+  } else {
+    rpEl.hidden = true;
+    rpEl.innerHTML = "";
+  }
 }
 
 function pick(n) {

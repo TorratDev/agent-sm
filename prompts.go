@@ -27,6 +27,8 @@ type PromptInput struct {
 	Step         Step
 	Profile      Profile
 	PromptFS     fs.FS             // defaults to promptFS when nil
+	Role         string            // optional override for Step.Role (e.g. "reviewer-reconcile")
+	Lens         string            // optional review lens ("correctness", "contracts", "simplicity", "security")
 	Preamble     string            // trusted dispatch/preamble text
 	Notes        string            // frozen operator notes (trusted)
 	Untrusted    map[string]string // slot name -> data; absent/empty means the slot is not rendered
@@ -110,11 +112,15 @@ func untrustedBlock(name string, cap int, data string) string {
 // compilePrompt purely compiles a PromptInput into a PromptTree, enforcing trust boundaries,
 // required fragments, and untrusted slot validation/caps.
 func compilePrompt(in PromptInput) (PromptTree, error) {
-	if in.Step.Role == "" {
+	roleName := in.Role
+	if roleName == "" {
+		roleName = in.Step.Role
+	}
+	if roleName == "" {
 		return PromptTree{}, fmt.Errorf("step %s has no role", in.State)
 	}
 	if strings.TrimSpace(in.Step.Schema) == "" {
-		return PromptTree{}, fmt.Errorf("step %s (%s) has no schema", in.State, in.Step.Role)
+		return PromptTree{}, fmt.Errorf("step %s (%s) has no schema", in.State, roleName)
 	}
 	for name := range in.Untrusted {
 		if _, ok := promptSlots[name]; !ok {
@@ -130,11 +136,28 @@ func compilePrompt(in PromptInput) (PromptTree, error) {
 	if in.Profile.Legacy {
 		roleDir = ""
 	}
-	role, err := readPromptFragment(in.PromptFS, in.Profile.PromptsDir, roleDir+in.Step.Role+".md")
+	role, err := readPromptFragment(in.PromptFS, in.Profile.PromptsDir, roleDir+roleName+".md")
+	if err != nil && in.Profile.Legacy {
+		// Fall back to generic/ for new roles like reviewer-reconcile on legacy profiles.
+		if gRole, gErr := readPromptFragment(in.PromptFS, in.Profile.PromptsDir, "generic/"+roleName+".md"); gErr == nil {
+			role, err = gRole, nil
+		}
+	}
 	if err != nil {
 		return PromptTree{}, err
 	}
 	system := rtk + "\n\n" + role
+	if in.Lens != "" {
+		lensRel := roleDir + "review-lens-" + in.Lens + ".md"
+		lensFrag, lErr := readPromptFragment(in.PromptFS, in.Profile.PromptsDir, lensRel)
+		if lErr != nil && in.Profile.Legacy {
+			lensFrag, lErr = readPromptFragment(in.PromptFS, in.Profile.PromptsDir, "generic/review-lens-"+in.Lens+".md")
+		}
+		if lErr != nil {
+			return PromptTree{}, lErr
+		}
+		system += "\n\n" + lensFrag
+	}
 	if in.Profile.Legacy { // SM_PROBE_PYTHON belongs to legacy profiles only
 		system = strings.ReplaceAll(system, defaultProbePython, probePython(in.Profile))
 	}
@@ -261,4 +284,26 @@ func compileRunPrompt(r *Run, in PromptInput) (PromptTree, error) {
 		}
 	}
 	return compilePrompt(in)
+}
+
+// rolePromptFor compiles the system prompt for an agentSpec (including any lens fragment).
+func rolePromptFor(p Profile, spec agentSpec) (string, error) {
+	st := steps[spec.State]
+	if spec.Role != "" {
+		st.Role = spec.Role
+	}
+	if spec.Schema != "" {
+		st.Schema = spec.Schema
+	}
+	tree, err := compilePrompt(PromptInput{
+		State:   spec.State,
+		Step:    st,
+		Profile: p,
+		Role:    spec.Role,
+		Lens:    spec.Lens,
+	})
+	if err != nil {
+		return "", err
+	}
+	return tree.System, nil
 }

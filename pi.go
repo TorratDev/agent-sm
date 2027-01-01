@@ -78,16 +78,93 @@ func piAgent(r *Run, state State, prompt string, out any, transcript *agentTrans
 }
 
 func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) (res Out, unreachable bool) {
-	state := tree.State
-	sessionStart := time.Now()
-	c := r.Ctx
-	step := r.Step(state)
-	if r.Root.Err() != nil {
-		return Cancelled, false
+	step := r.Step(tree.State)
+	spec := agentSpec{
+		State:    tree.State,
+		Name:     step.Name,
+		Role:     step.Role,
+		Model:    stepModel(r.Profile, step),
+		Schema:   tree.Schema,
+		Edit:     step.Edit,
+		LimitUSD: r.Profile.SessionLimit,
 	}
-	resv, ok := r.Budget.Reserve(r.Profile.SessionLimit)
+	if spec.Schema == "" {
+		spec.Schema = step.Schema
+	}
+	ar, unreach := piAgentSpec(r, spec, tree, transcript)
+	if r != nil && r.Budget != nil && r.Ctx != nil {
+		snap := r.Budget.Snapshot()
+		r.Ctx.Cost, r.Ctx.CostUnknown = snap.Spent, snap.Unknown
+	}
+	if ar.Out == Ok {
+		if r != nil && r.Ctx != nil {
+			r.Ctx.rejected = ""
+		}
+		if out != nil && len(ar.Value) > 0 {
+			if err := json.Unmarshal(ar.Value, out); err != nil {
+				if r != nil && r.Ctx != nil {
+					r.Ctx.rejected = err.Error()
+				}
+				return Invalid, false
+			}
+		}
+		return Ok, false
+	}
+	if ar.Out == Invalid && ar.Err != nil && r != nil && r.Ctx != nil {
+		r.Ctx.rejected = ar.Err.Error()
+	}
+	return ar.Out, unreach
+}
+
+func piAgentSpec(r *Run, spec agentSpec, tree PromptTree, transcript *agentTranscript) (res agentResult, unreachable bool) {
+	state := spec.State
+	sessionStart := time.Now()
+	step := r.Step(state)
+	statsID := r.nextStatsID(spec.Name)
+	res = agentResult{ID: spec.Name, StatsID: statsID}
+
+	var repo, scratch, unit string
+	var issue, rounds int
+	if r != nil {
+		repo = r.ID.Repo
+		issue = r.ID.Issue
+		scratch = r.scratchDir
+		rounds = r.Rounds
+		if r.Ctx != nil {
+			if r.Ctx.Repo != "" {
+				repo = r.Ctx.Repo
+			}
+			if r.Ctx.Issue > 0 {
+				issue = r.Ctx.Issue
+			}
+			if r.Ctx.Scratch != "" {
+				scratch = r.Ctx.Scratch
+			}
+			if state == Investigate && r.Ctx.UnitIdx >= 0 && r.Ctx.UnitIdx < len(r.Ctx.Units) {
+				unit = r.Ctx.Units[r.Ctx.UnitIdx].ID
+			}
+			if rounds == 0 {
+				rounds = r.Ctx.Rounds
+			}
+		}
+	}
+
+	rootCtx := context.Background()
+	if r != nil && r.Root != nil {
+		rootCtx = r.Root
+	}
+	if rootCtx.Err() != nil {
+		res.Out, res.Err = Cancelled, rootCtx.Err()
+		return res, false
+	}
+	limitReq := spec.LimitUSD
+	if limitReq <= 0 {
+		limitReq = r.Profile.SessionLimit
+	}
+	resv, ok := r.Budget.Reserve(limitReq)
 	if !ok { // reject before spawning: no budget left or tainted means no session at all
-		return OverBudget, false
+		res.Out, res.Err = OverBudget, fmt.Errorf("run budget exhausted or tainted")
+		return res, false
 	}
 	committed := false
 	defer func() {
@@ -96,19 +173,27 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 		}
 	}()
 	limit := resv.Limit
-	ctx, cancel := context.WithTimeout(r.Root, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
+	ctx, cancel := context.WithTimeout(rootCtx, time.Duration(r.Profile.TimeoutMinutes*float64(time.Minute)))
 	defer cancel()
 	var dir string
 	var err error
 	if transcript != nil {
 		dir = transcript.dir
 	} else {
-		dir, err = os.MkdirTemp(c.Scratch, "pi-")
+		dir, err = os.MkdirTemp(scratch, "pi-")
 		if err != nil {
-			r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-			return Invalid, false
+			r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+			res.Out, res.Err = Invalid, err
+			return res, false
 		}
 		defer os.RemoveAll(dir)
+	}
+	schema := spec.Schema
+	if schema == "" {
+		schema = tree.Schema
+	}
+	if schema == "" {
+		schema = step.Schema
 	}
 	// pi reads its system prompt and the user message from files: argv has a size limit on Windows.
 	promptDir := dir
@@ -116,55 +201,67 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 		promptDir = r.distillBundle
 	}
 	systemPath, messagePath := filepath.Join(promptDir, "system.md"), filepath.Join(promptDir, "prompt.md")
-	message := tree.User + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + tree.Schema
+	message := tree.User + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + schema
 	pHash := promptHash(tree.System, message)
 	if r.Telemetry != nil {
 		r.Telemetry.enrichActivePromptHash(pHash)
 	}
 	if err := os.WriteFile(systemPath, []byte(tree.System), 0o600); err != nil {
-		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-		return Invalid, false
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+		res.Out, res.Err = Invalid, err
+		return res, false
 	}
 	if err := os.WriteFile(messagePath, []byte(message), 0o600); err != nil {
-		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-		return Invalid, false
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+		res.Out, res.Err = Invalid, err
+		return res, false
 	}
-	model := stepModel(r.Profile, step)
-	args := piArgs(step, model, systemPath, messagePath)
+	model := spec.Model
+	if model == "" {
+		model = stepModel(r.Profile, step)
+	}
+	if spec.Tools == "" && step.Tools != "" {
+		spec.Tools = step.Tools
+	}
+	args := piArgsFor(spec, systemPath, messagePath)
 	if transcript != nil {
 		if err := transcript.request(args, state, cancel); err != nil {
-			r.Event(map[string]any{"event": "transcript-error", "err": err.Error()})
-			return Invalid, false
+			r.Event(map[string]any{"event": "transcript-error", "worker": spec.Name, "err": err.Error()})
+			res.Out, res.Err = Invalid, err
+			return res, false
 		}
 	}
 	sbCfg := r.effectiveSandbox()
 	if !sbCfg.Off {
 		if err := runPiAuth(r, ctx, model, r.Profile.TimeoutMinutes, pHash); err != nil {
-			r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-			return Invalid, false
+			r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+			res.Out, res.Err = Invalid, err
+			return res, false
 		}
 	}
 	files := dir
 	if state == Diagnose {
-		files = c.Scratch // the auditor reads the run's run.log, events.jsonl, ctx.json and transcripts there
+		files = scratch // the auditor reads the run's run.log, events.jsonl, ctx.json and transcripts there
 	} else if state == Distill && r.distillBundle != "" {
 		files = r.distillBundle
 	}
 	scratchMount, err := r.scratchSpec(state)
 	if err != nil {
-		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-		return Invalid, false
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+		res.Out, res.Err = Invalid, err
+		return res, false
 	}
 	sbSpan := r.startSubphase("sandbox", spanMeta{Model: model, PromptHash: pHash})
-	cmd, err := sandboxed(ctx, sbCfg, r.Profile, c.Repo, files, step.Edit, scratchMount, args)
+	cmd, err := sandboxed(ctx, sbCfg, r.Profile, repo, files, spec.Edit, scratchMount, args)
 	sbExtra := map[string]any{"ok": err == nil}
 	if err != nil {
 		sbExtra["err"] = err.Error()
 	}
 	sbSpan.end(sbExtra)
 	if err != nil {
-		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
-		return Invalid, false
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
+		res.Out, res.Err = Invalid, err
+		return res, false
 	}
 	diagnostics := &boundedOutput{limit: 64 << 10}
 	cmd.Stderr = diagnostics
@@ -198,16 +295,33 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	}
 	if perr != nil {
 		endPi(false, perr, "")
-		r.Event(map[string]any{"event": "agent-error", "err": perr.Error()})
-		return Invalid, false
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": perr.Error()})
+		res.Out, res.Err = Invalid, perr
+		return res, false
 	}
 
-	st := &Stats{Provider: "pi", RunID: r.ID.String(), Attempt: r.ID.Attempt, Worker: workerLabel(), PromptHash: pHash, Visit: r.Visits[state], Repo: c.Repo, Issue: c.Issue, State: step.Name, Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
-	if state == Investigate && c.UnitIdx >= 0 && c.UnitIdx < len(c.Units) {
-		st.Unit = c.Units[c.UnitIdx].ID
+	st := &Stats{
+		ID:         statsID,
+		Provider:   "pi",
+		RunID:      r.ID.String(),
+		Attempt:    r.ID.Attempt,
+		Worker:     workerLabel(),
+		Lens:       spec.Lens,
+		Round:      rounds,
+		PromptHash: pHash,
+		Visit:      r.Visits[state],
+		Repo:       repo,
+		Issue:      issue,
+		State:      step.Name,
+		Model:      model,
+		ToolCalls:  map[string]int{},
+		BashCmds:   map[string]int{},
+		Unit:       unit,
 	}
-	start := time.Now()
-	prog := &progress{r: r, c: c, state: state, unit: st.Unit, start: start}
+	if state == Review || spec.Lens != "" || (spec.Name != "" && spec.Name != step.Name) {
+		st.Reviewer = spec.Name
+	}
+	prog := newProgress(r, spec, unit, spec.Parallel)
 	var reader io.Reader = stdout
 	if transcript != nil {
 		reader = io.TeeReader(stdout, transcript.stdout)
@@ -286,7 +400,7 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	}
 	runErr := cmd.Wait()
 	if err := sc.Err(); err != nil {
-		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": err.Error()})
 		runErr = err
 	}
 	endPi(runErr == nil && agentErr == nil, firstNonNilErr(agentErr, runErr), st.SessionID)
@@ -297,23 +411,26 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	st.UsageUnknown = !allKnown
 	r.Budget.Commit(resv, st.CostUSD, allKnown)
 	committed = true
-	snap := r.Budget.Snapshot()
-	c.Cost, c.CostUnknown = snap.Spent, snap.Unknown
+	res.Cost = st.CostUSD
+	res.Unknown = st.UsageUnknown
 	defer func() {
-		st.Outcome, st.OK = res.String(), res == Ok
+		st.Outcome, st.OK = res.Out.String(), res.Out == Ok
 		if err := r.Stats.Write(st); err != nil {
-			r.Event(map[string]any{"event": "stats-error", "err": err.Error()})
+			r.Event(map[string]any{"event": "stats-error", "worker": spec.Name, "err": err.Error()})
 		}
 		r.Event(map[string]any{"event": "agent", "stats": st})
 	}()
-	if r.Root.Err() != nil { // SIGINT/SIGTERM, not an invalid answer or a timeout
-		return Cancelled, false
+	if rootCtx.Err() != nil { // SIGINT/SIGTERM, not an invalid answer or a timeout
+		res.Out, res.Err = Cancelled, rootCtx.Err()
+		return res, false
 	}
 	if limit > 0 && st.CostUSD >= limit {
-		return OverBudget, false
+		res.Out, res.Err = OverBudget, fmt.Errorf("session cost %.4f reached limit %.4f", st.CostUSD, limit)
+		return res, false
 	}
 	if ctx.Err() == context.DeadlineExceeded && len(result) == 0 {
-		return Timeout, false
+		res.Out, res.Err = Timeout, ctx.Err()
+		return res, false
 	}
 	if runErr != nil || agentErr != nil || len(result) == 0 {
 		detail := ""
@@ -321,19 +438,33 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 			detail = agentErr.Error()
 		} else if runErr != nil {
 			detail = runErr.Error()
+		} else {
+			detail = "empty response from pi"
 		}
-		r.Event(map[string]any{"event": "agent-error", "err": detail, "stderr": tail(diagnostics.String(), 1500)})
-		return Invalid, agentErr != nil && providerUnreachable.MatchString(agentErr.Error())
+		r.Event(map[string]any{"event": "agent-error", "worker": spec.Name, "err": detail, "stderr": tail(diagnostics.String(), 1500)})
+		res.Out, res.Err = Invalid, fmt.Errorf("%s", detail)
+		return res, agentErr != nil && providerUnreachable.MatchString(agentErr.Error())
 	}
 	result = answerJSON(result)
-	if err := validateResult(result, step.Schema, out); err != nil {
-		r.Event(map[string]any{"event": "invalid-result", "err": err.Error()})
-		c.rejected = err.Error()
-		return Invalid, false
+	var raw json.RawMessage
+	if err := validateResult(result, schema, &raw); err != nil {
+		r.Event(map[string]any{"event": "invalid-result", "worker": spec.Name, "err": err.Error()})
+		res.Out, res.Err = Invalid, err
+		return res, false
 	}
-	c.rejected = ""
+	if state == Review {
+		var hdr struct {
+			Verdict string `json:"verdict"`
+		}
+		if json.Unmarshal(result, &hdr) == nil && hdr.Verdict != "" {
+			st.Verdict = hdr.Verdict
+		}
+	}
 	st.Result = tail(string(result), 1500)
-	return Ok, false
+	res.Out = Ok
+	res.Value = append(json.RawMessage(nil), result...)
+	res.Err = nil
+	return res, false
 }
 
 // providerUnreachable matches pi's errors for a provider connection that failed before any answer
@@ -400,16 +531,21 @@ func escapeControlChars(s string) string {
 // reach argv. Every step gets a shell: the sandbox, not a command list, limits what it reaches,
 // and steps that do not edit see the worktree read-only.
 func piArgs(step Step, model, systemPath, messagePath string) []string {
-	tools := step.Tools
+	return piArgsFor(agentSpec{Edit: step.Edit, Tools: step.Tools, Model: model}, systemPath, messagePath)
+}
+
+// piArgsFor builds the pi command line from an immutable agentSpec.
+func piArgsFor(spec agentSpec, systemPath, messagePath string) []string {
+	tools := spec.Tools
 	if tools == "" {
 		tools = "read,grep,find,ls,bash"
-		if step.Edit {
+		if spec.Edit {
 			tools += ",edit,write"
 		}
 	}
 	return []string{"-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills",
 		"--no-prompt-templates", "--no-themes", "--no-mcp", "--tools", tools,
-		"--model", model, "--append-system-prompt", systemPath, "@" + messagePath}
+		"--model", spec.Model, "--append-system-prompt", systemPath, "@" + messagePath}
 }
 
 // modelOptions is the model list the page offers for each step.

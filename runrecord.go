@@ -29,11 +29,16 @@ type RunRecord struct {
 	DiffHash      string         `json:"diff_hash,omitempty"`
 	PR            string         `json:"pr,omitempty"`
 	PRHead        string         `json:"pr_head,omitempty"`
-	CommitSHA     string         `json:"commit_sha,omitempty"`
-	FollowUps     []string       `json:"follow_ups,omitempty"`
-	Visits        map[string]int `json:"visits,omitempty"`
-	Rounds        int            `json:"rounds"`
-	Annotations   map[string]any `json:"annotations,omitempty"`
+	CommitSHA     string          `json:"commit_sha,omitempty"`
+	FollowUps     []string        `json:"follow_ups,omitempty"`
+	Visits        map[string]int  `json:"visits,omitempty"`
+	Rounds        int             `json:"rounds"`
+	Reviewers     []ReviewOutcome `json:"reviewers,omitempty"`
+	ReviewVerdict string          `json:"review_verdict,omitempty"`
+	ReviewQuorum  int             `json:"review_quorum,omitempty"`
+	ReviewNits    []ReviewFinding `json:"review_nits,omitempty"`
+	Reconcile     *ReviewOutcome  `json:"reconcile,omitempty"`
+	Annotations   map[string]any  `json:"annotations,omitempty"`
 }
 
 func (rec *RunRecord) validate() (RunID, error) {

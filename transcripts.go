@@ -26,16 +26,48 @@ func (w *transcriptOutput) Write(p []byte) (int, error) {
 
 type agentTranscript struct {
 	dir, provider, sessionID, repo, schema, manifestHash string
+	worker, lens, model, role                            string
 	stdout, stderr                                       *transcriptOutput
 }
 
 func newTranscript(r *Run, state State) (*agentTranscript, error) {
+	step := r.Step(state)
+	return newTranscriptFor(r, agentSpec{
+		State:  state,
+		Name:   step.Name,
+		Role:   step.Role,
+		Model:  stepModel(r.Profile, step),
+		Schema: step.Schema,
+		Edit:   step.Edit,
+	})
+}
+
+func newTranscriptFor(r *Run, spec agentSpec) (*agentTranscript, error) {
 	c := r.Ctx
-	root := filepath.Join(c.Scratch, "transcripts")
+	scratch := r.scratchDir
+	repo := r.ID.Repo
+	issue := r.ID.Issue
+	if c != nil {
+		if c.Scratch != "" {
+			scratch = c.Scratch
+		}
+		if c.Repo != "" {
+			repo = c.Repo
+		}
+		if c.Issue > 0 {
+			issue = c.Issue
+		}
+	}
+	root := filepath.Join(scratch, "transcripts")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp(root, r.Profile.Provider+"-"+r.Step(state).Name+"-")
+	step := r.Step(spec.State)
+	prefix := r.Profile.Provider + "-" + step.Name
+	if w := sanitizeWorkerName(spec.Name); w != "" && w != step.Name {
+		prefix += "-" + w
+	}
+	dir, err := os.MkdirTemp(root, prefix+"-")
 	if err != nil {
 		return nil, err
 	}
@@ -47,9 +79,28 @@ func newTranscript(r *Run, state State) (*agentTranscript, error) {
 	if err != nil {
 		return nil, errors.Join(err, stdout.Close())
 	}
-	t := &agentTranscript{dir: dir, provider: r.Profile.Provider, repo: c.Repo, schema: r.Step(state).Schema, manifestHash: r.manifestHash(),
-		stdout: &transcriptOutput{File: stdout}, stderr: &transcriptOutput{File: stderr}}
-	r.Event(map[string]any{"event": "transcript", "path": dir, "state": r.Step(state).Name, "issue": c.Issue})
+	schema := spec.Schema
+	if schema == "" {
+		schema = step.Schema
+	}
+	role := spec.Role
+	if role == "" {
+		role = step.Role
+	}
+	t := &agentTranscript{
+		dir: dir, provider: r.Profile.Provider, repo: repo, schema: schema,
+		manifestHash: r.manifestHash(), worker: spec.Name, lens: spec.Lens,
+		model: spec.Model, role: role,
+		stdout: &transcriptOutput{File: stdout}, stderr: &transcriptOutput{File: stderr},
+	}
+	ev := map[string]any{"event": "transcript", "path": dir, "state": step.Name, "issue": issue}
+	if spec.Name != "" {
+		ev["worker"] = spec.Name
+	}
+	if spec.Lens != "" {
+		ev["lens"] = spec.Lens
+	}
+	r.Event(ev)
 	return t, nil
 }
 
@@ -67,10 +118,23 @@ func (t *agentTranscript) request(args []string, state State, cancel context.Can
 	if schema == "" {
 		schema = steps[state].Schema
 	}
-	return transcriptJSON(filepath.Join(t.dir, "request.json"), map[string]any{
+	req := map[string]any{
 		"provider": t.provider, "args": args, "cwd": t.repo,
 		"state": state.String(), "schema": schema, "manifest_hash": t.manifestHash, "started": time.Now().UTC(),
-	})
+	}
+	if t.worker != "" {
+		req["worker"] = t.worker
+	}
+	if t.lens != "" {
+		req["lens"] = t.lens
+	}
+	if t.model != "" {
+		req["model"] = t.model
+	}
+	if t.role != "" {
+		req["role"] = t.role
+	}
+	return transcriptJSON(filepath.Join(t.dir, "request.json"), req)
 }
 
 func (t *agentTranscript) finish(result Out) error {

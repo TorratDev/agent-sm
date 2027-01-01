@@ -693,10 +693,13 @@ type runSummary struct {
 	CandidateTree string     `json:"candidate_tree,omitempty"`
 	ReviewedTree  string     `json:"reviewed_tree,omitempty"`
 	DiffHash      string     `json:"diff_hash,omitempty"`
-	Rounds        int        `json:"rounds,omitempty"`
-	Feedback      string     `json:"feedback,omitempty"`  // first line of the last check/review failure
-	Verdict       string     `json:"verdict,omitempty"`   // first line of the reviewer's reasons
-	Diagnosis     *Diagnosis `json:"diagnosis,omitempty"` // the auditor's finding on a failed run
+	Rounds        int             `json:"rounds,omitempty"`
+	Feedback      string          `json:"feedback,omitempty"`  // first line of the last check/review failure
+	Verdict       string          `json:"verdict,omitempty"`   // first line of the reviewer's reasons
+	ReviewVerdict string          `json:"review_verdict,omitempty"`
+	Reviewers     []ReviewOutcome `json:"reviewers,omitempty"`
+	ReviewNits    []ReviewFinding `json:"review_nits,omitempty"`
+	Diagnosis     *Diagnosis      `json:"diagnosis,omitempty"` // the auditor's finding on a failed run
 }
 
 // firstLine keeps the first line of s, plus the next one when the first is only a heading
@@ -739,19 +742,32 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 		rs.DiffHash = rec.DiffHash
 		rs.PRHead = rec.PRHead
 		rs.Rounds = rec.Rounds
+		rs.ReviewVerdict = rec.ReviewVerdict
+		rs.Reviewers = rec.Reviewers
+		rs.ReviewNits = rec.ReviewNits
 		if rec.PR != "" {
 			rs.PR = rec.PR
 		}
 	}
+	var evReviewers []ReviewOutcome
+	var evReviewVerdict string
+	var evNits []ReviewFinding
 	for _, l := range readLines(evPath, 5000) {
 		var e struct {
 			State, Out, Exit, Event, URL, T string
-			RunID                           string  `json:"run_id"`
-			Repo                            string  `json:"repo"`
-			Commit                          string  `json:"commit"`
-			PRHead                          string  `json:"pr_head"`
-			Cost                            float64 `json:"cost_usd"`
-			Usage                           float64 `json:"usage"`
+			RunID                           string          `json:"run_id"`
+			Repo                            string          `json:"repo"`
+			Commit                          string          `json:"commit"`
+			PRHead                          string          `json:"pr_head"`
+			Cost                            float64         `json:"cost_usd"`
+			Usage                           float64         `json:"usage"`
+			Reviewer                        string          `json:"reviewer"`
+			Lens                            string          `json:"lens"`
+			Model                           string          `json:"model"`
+			Verdict                         string          `json:"verdict"`
+			Round                           int             `json:"round"`
+			StatsID                         string          `json:"stats_id"`
+			Nits                            []ReviewFinding `json:"nits"`
 		}
 		if json.Unmarshal(l, &e) != nil {
 			continue
@@ -774,6 +790,23 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 			continue
 		case e.Event == "resume":
 			rs.Exit, rs.Ended = "", "" // a resumed run continues after its earlier exit
+		case e.Event == "review-reviewer":
+			evReviewers = append(evReviewers, ReviewOutcome{
+				Reviewer: e.Reviewer,
+				Lens:     e.Lens,
+				Model:    e.Model,
+				Verdict:  e.Verdict,
+				CostUSD:  e.Cost,
+				Round:    e.Round,
+				Out:      e.Out,
+				StatsID:  e.StatsID,
+			})
+		case e.Event == "review-nits":
+			evNits = append(evNits, e.Nits...)
+		case e.Event == "review-panel":
+			if e.Verdict != "" {
+				evReviewVerdict = e.Verdict
+			}
 		case e.State != "" && e.Out != "":
 			rs.Steps = append(rs.Steps, runStep{e.State, e.Out})
 			rs.Cost = cost
@@ -792,14 +825,35 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 			}
 		}
 	}
+	if len(rs.Reviewers) == 0 && len(evReviewers) > 0 {
+		rs.Reviewers = evReviewers
+	}
+	if rs.ReviewVerdict == "" && evReviewVerdict != "" {
+		rs.ReviewVerdict = evReviewVerdict
+	}
+	if len(rs.ReviewNits) == 0 && len(evNits) > 0 {
+		rs.ReviewNits = dedupeAndSortFindings(evNits)
+	}
 	var c struct {
 		Title, Feedback, Verdict string
 		Rounds                   int
+		ReviewOutcomes           []ReviewOutcome `json:"review_outcomes"`
+		ReviewNits               []ReviewFinding `json:"review_nits"`
+		ReviewVerdict            string          `json:"review_verdict"`
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "ctx.json")); err == nil && json.Unmarshal(b, &c) == nil {
 		rs.Title, rs.Feedback, rs.Verdict = c.Title, firstLine(c.Feedback), firstLine(c.Verdict)
 		if rs.Rounds == 0 && c.Rounds > 0 {
 			rs.Rounds = c.Rounds
+		}
+		if len(rs.Reviewers) == 0 && len(c.ReviewOutcomes) > 0 {
+			rs.Reviewers = c.ReviewOutcomes
+		}
+		if len(rs.ReviewNits) == 0 && len(c.ReviewNits) > 0 {
+			rs.ReviewNits = c.ReviewNits
+		}
+		if rs.ReviewVerdict == "" && c.ReviewVerdict != "" {
+			rs.ReviewVerdict = c.ReviewVerdict
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "diagnosis.json")); err == nil {

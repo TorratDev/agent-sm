@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"os"
@@ -36,16 +37,119 @@ func agentPrompt(r *Run, state State, in PromptInput, out any) Out {
 }
 
 func agentTree(r *Run, tree PromptTree, out any) Out {
-	tree.User = withRejection(tree.User, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
+	step := r.Step(tree.State)
+	spec := agentSpec{
+		State:    tree.State,
+		Name:     step.Name,
+		Role:     step.Role,
+		Model:    stepModel(r.Profile, step),
+		Schema:   tree.Schema,
+		Edit:     step.Edit,
+		LimitUSD: r.Profile.SessionLimit,
+	}
+	if spec.Schema == "" {
+		spec.Schema = step.Schema
+	}
+	if r.Ctx != nil && r.Ctx.rejected != "" {
+		tree.User = withRejection(tree.User, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
+	}
+	res := runAgentTree(r, spec, tree)
+	if r != nil && r.Budget != nil && r.Ctx != nil {
+		snap := r.Budget.Snapshot()
+		r.Ctx.Cost, r.Ctx.CostUnknown = snap.Spent, snap.Unknown
+	}
+	if res.Out == Ok {
+		if r.Ctx != nil {
+			r.Ctx.rejected = ""
+		}
+		if out != nil && len(res.Value) > 0 {
+			if err := json.Unmarshal(res.Value, out); err != nil {
+				if r.Ctx != nil {
+					r.Ctx.rejected = err.Error()
+				}
+				return Invalid
+			}
+		}
+		return Ok
+	}
+	if res.Out == Invalid && res.Err != nil && r.Ctx != nil {
+		r.Ctx.rejected = res.Err.Error()
+	}
+	return res.Out
+}
+
+func runAgent(r *Run, spec agentSpec, prompt string) agentResult {
+	return runAgentInput(r, spec, PromptInput{
+		State:    spec.State,
+		Role:     spec.Role,
+		Lens:     spec.Lens,
+		Preamble: prompt,
+	})
+}
+
+func runAgentInput(r *Run, spec agentSpec, in PromptInput) agentResult {
+	validated, err := validateAgentSpec(r, spec)
+	if err != nil {
+		if r != nil {
+			r.Event(map[string]any{"event": "agent-error", "state": r.Step(spec.State).Name, "worker": spec.Name, "err": err.Error()})
+		}
+		return agentResult{ID: spec.Name, Out: Invalid, Err: err}
+	}
+	spec = validated
+	step := steps[spec.State]
+	if r != nil {
+		step = r.Step(spec.State)
+	}
+	step.Role = spec.Role
+	step.Schema = spec.Schema
+	step.Edit = spec.Edit
+	in.State = spec.State
+	in.Step = step
+	in.Role = spec.Role
+	in.Lens = spec.Lens
+	tree, err := compileRunPrompt(r, in)
+	if err != nil {
+		if r != nil {
+			r.Event(map[string]any{"event": "agent-error", "state": step.Name, "worker": spec.Name, "err": err.Error()})
+		}
+		return agentResult{ID: spec.Name, Out: Invalid, Err: err}
+	}
+	return runAgentTree(r, spec, tree)
+}
+
+func runAgentTree(r *Run, spec agentSpec, tree PromptTree) agentResult {
+	validated, err := validateAgentSpec(r, spec)
+	if err != nil {
+		return agentResult{ID: spec.Name, Out: Invalid, Err: err}
+	}
+	spec = validated
+	baseUser := tree.User
+	rejected := ""
+	rootCtx := context.Background()
+	if r != nil && r.Root != nil {
+		rootCtx = r.Root
+	}
 	for try := 0; ; try++ {
-		res, unreachable := agentSessionTree(r, tree, out)
+		attemptTree := tree
+		attemptTree.User = withRejection(baseUser, rejected)
+		res, unreachable := agentSession(r, spec, attemptTree)
+		if res.Out == Invalid && res.Err != nil {
+			rejected = res.Err.Error()
+		}
 		if !unreachable || try == len(providerRetryWaits) {
 			return res
 		}
-		r.Event(map[string]any{"event": "agent-retry", "state": r.Step(tree.State).Name, "wait": providerRetryWaits[try].String()})
+		if r != nil {
+			r.Event(map[string]any{
+				"event":  "agent-retry",
+				"state":  r.Step(spec.State).Name,
+				"worker": spec.Name,
+				"wait":   providerRetryWaits[try].String(),
+			})
+		}
 		select {
 		case <-time.After(providerRetryWaits[try]):
-		case <-r.Root.Done():
+		case <-rootCtx.Done():
 			return res
 		}
 	}
@@ -59,33 +163,33 @@ func withRejection(prompt, rejected string) string {
 	return prompt + "\n\nYour previous answer was rejected: " + rejected + ". Return the corrected JSON object."
 }
 
-func agentSessionTree(r *Run, tree PromptTree, out any) (result Out, unreachable bool) {
+func agentSession(r *Run, spec agentSpec, tree PromptTree) (result agentResult, unreachable bool) {
 	var stateSpan *span
 	if r != nil && r.Telemetry != nil && r.Telemetry.currentParent() == nil {
-		step := r.Step(tree.State)
-		stateSpan = r.startStateSpan(step.Name, spanMeta{Model: stepModel(r.Profile, step)})
+		step := r.Step(spec.State)
+		stateSpan = r.startStateSpan(step.Name, spanMeta{Model: spec.Model})
 		defer func() {
-			stateSpan.end(map[string]any{"result": result.String(), "ok": result == Ok})
+			stateSpan.end(map[string]any{"result": result.Out.String(), "ok": result.Out == Ok, "worker": spec.Name})
 		}()
 	}
 	var transcript *agentTranscript
-	if r.Profile.Transcripts {
+	if r != nil && r.Profile.Transcripts {
 		var err error
 		// Transcripts are diagnostics, on by default: a capture failure is logged and never
 		// changes the step's outcome, so a paid-for result is not thrown away.
-		transcript, err = newTranscript(r, tree.State)
+		transcript, err = newTranscriptFor(r, spec)
 		if err != nil {
-			r.Event(map[string]any{"event": "transcript-error", "err": err.Error()})
+			r.Event(map[string]any{"event": "transcript-error", "worker": spec.Name, "err": err.Error()})
 			transcript = nil
 		} else {
 			defer func() {
-				if err := transcript.finish(result); err != nil {
-					r.Event(map[string]any{"event": "transcript-error", "path": transcript.dir, "err": err.Error()})
+				if err := transcript.finish(result.Out); err != nil {
+					r.Event(map[string]any{"event": "transcript-error", "path": transcript.dir, "worker": spec.Name, "err": err.Error()})
 				}
 			}()
 		}
 	}
-	return piAgentTree(r, tree, out, transcript)
+	return piAgentSpec(r, spec, tree, transcript)
 }
 
 func process(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
