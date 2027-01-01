@@ -92,7 +92,7 @@ echo edit > edited.txt && git status --short`)
 	if _, err := os.Stat(filepath.Join(mc, "marker")); err == nil {
 		t.Fatal("the agent wrote the host's module cache")
 	}
-	if b, _ := os.ReadFile(filepath.Join(scratchRoot(), "sandbox-cache", "go-mod", "upper", "marker")); string(b) != "m\n" {
+	if b, _ := os.ReadFile(filepath.Join(sandboxCacheDir(wt), "go-mod", "upper", "marker")); string(b) != "m\n" {
 		t.Fatal("the module cache is not agent-sm's own")
 	}
 	if !bwrapOverlay() {
@@ -146,10 +146,86 @@ func TestBwrapSandboxReadsLinkedFiles(t *testing.T) {
 func TestSandboxEnvDropsCredentials(t *testing.T) {
 	t.Setenv("GH_TOKEN", "gh-secret")
 	t.Setenv("SSH_AUTH_SOCK", "/run/ssh-secret")
+	t.Setenv("OPENCODE_API_KEY", "opencode-secret")
+	t.Setenv("ANTHROPIC_API_KEY", "anthropic-secret")
+	t.Setenv("OPENAI_API_KEY", "openai-secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
 	t.Setenv("SM_SANDBOX_KEEP", "kept")
+	t.Setenv("LANG", "en_US.UTF-8")
 	env := strings.Join(sandboxEnv(), "\n")
-	if strings.Contains(env, "secret") || !strings.Contains(env, "SM_SANDBOX_KEEP=kept") {
-		t.Fatalf("sandbox env: %s", env)
+	for _, secret := range []string{"secret", "SM_SANDBOX_KEEP", "SSH_AUTH_SOCK"} {
+		if strings.Contains(env, secret) {
+			t.Fatalf("sandbox env leaked %q: %s", secret, env)
+		}
+	}
+	if !strings.Contains(env, "LANG=en_US.UTF-8") || !strings.Contains(env, "PATH=") {
+		t.Fatalf("sandbox env dropped allowlisted variables: %s", env)
+	}
+}
+
+// bwrap must not mount host / wholesale, and each repository/job gets its own cache overlays.
+func TestBwrapArgsExplicitMountsAndPerJobCache(t *testing.T) {
+	useProfile(t, defaultProfile("pi"))
+	_, wtA := worktreeFixture(t)
+	_, wtB := worktreeFixture(t)
+	home := realTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("SM_SCRATCH_ROOT", realTempDir(t))
+	for _, k := range []string{"GOPATH", "GOMODCACHE", "GOCACHE", "XDG_CACHE_HOME"} {
+		t.Setenv(k, "")
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".cargo", "registry"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsA, err := bwrapArgs(wtA, realTempDir(t), realTempDir(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsB, err := bwrapArgs(wtB, realTempDir(t), realTempDir(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joinedA := strings.Join(argsA, " ")
+	if strings.Contains(joinedA, "--ro-bind / /") || !strings.Contains(joinedA, "--ro-bind-try /usr /usr") {
+		t.Fatalf("expected explicit system mounts, not host root: %s", joinedA)
+	}
+	for _, sys := range []string{"/usr", "/bin", "/sbin", "/lib", "/etc"} {
+		if !strings.Contains(joinedA, "--ro-bind-try "+sys+" "+sys) {
+			t.Errorf("missing explicit system mount %s: %s", sys, joinedA)
+		}
+	}
+	upperA := filepath.Join(sandboxCacheDir(wtA), "cargo-registry", "upper")
+	upperB := filepath.Join(sandboxCacheDir(wtB), "cargo-registry", "upper")
+	if !strings.Contains(joinedA, upperA) || !strings.Contains(strings.Join(argsB, " "), upperB) {
+		t.Fatalf("cache uppers not wired per job: %s / %s", joinedA, strings.Join(argsB, " "))
+	}
+	if upperA == upperB {
+		t.Fatalf("two jobs share cache overlay upper %s", upperA)
+	}
+	if sandboxCacheDir(wtA) != sandboxCacheDir(wtA) {
+		t.Fatal("cache directory is not stable for one job")
+	}
+}
+
+func TestSweepSandboxTmpRemovesStaleSessions(t *testing.T) {
+	t.Setenv("SM_SCRATCH_ROOT", t.TempDir())
+	root := filepath.Join(scratchRoot(), "sandbox-tmp")
+	stale := filepath.Join(root, "stale-session", "tmp")
+	keep := filepath.Join(scratchRoot(), "other")
+	for _, d := range []string{stale, keep} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(stale, "leftover"), "x", 0o600)
+	writeFile(t, filepath.Join(keep, "keep"), "ok", 0o600)
+	sweepSandboxTmp()
+	if _, err := os.Stat(filepath.Join(root, "stale-session")); !os.IsNotExist(err) {
+		t.Fatalf("stale sandbox-tmp session was not swept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(keep, "keep")); err != nil {
+		t.Fatalf("sweep touched unrelated scratch data: %v", err)
 	}
 }
 

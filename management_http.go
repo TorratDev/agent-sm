@@ -7,10 +7,18 @@ import (
 	"net/http"
 )
 
-func managementRoutes(mux *http.ServeMux, m *manager, authed func(http.ResponseWriter, *http.Request) bool) {
+func managementRoutes(mux *http.ServeMux, m *manager, authed func(http.ResponseWriter, *http.Request) bool, readAuth ...func(*http.Request) bool) {
 	mux.HandleFunc("/api/management", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if len(readAuth) > 0 {
+			if !readAuth[0](r) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		} else if !authed(w, r) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

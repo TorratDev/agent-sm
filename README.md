@@ -152,16 +152,21 @@ Every step runs as `pi -p --mode json` with `--no-extensions --no-skills --no-mc
 sandbox (`sandbox.go`). Every step gets `read,grep,find,ls,bash`; steps that edit also get
 `edit,write`. The sandbox, not a command list, limits what the agent reaches:
 
-- **Linux: bubblewrap (`bwrap`)**, no image. The host is mounted read-only with an empty home,
-  `/tmp` and `/run`. Read-only again inside: the `PATH` directories under home, `GOROOT` when it is
-  under home, `~/.rustup`, `~/.dotnet`, pi's install and login (`~/.pi/agent`), `add_dirs` and the
-  prompt files. The worktree is the only writable host directory, and only for steps that edit;
-  anything written elsewhere vanishes with the sandbox. The empty home and `/tmp` are directories on
-  disk (`<state>/agent-sm/sandbox-tmp`), deleted when the session ends, so a large download does not
-  take RAM the way tmpfs would. The Go module and build caches,
-  Cargo's registry and git caches and NuGet packages: the agent writes only agent-sm's own cache
-  (`<state>/agent-sm/sandbox-cache`), never the host's, so its downloads persist between steps and it
-  cannot change what the host's checks build with. With bwrap 0.11 or later the host's caches are the
+- **Linux: bubblewrap (`bwrap`)**, no image. Only explicit system directories (`/usr`, `/bin`,
+  `/sbin`, `/lib*`, `/etc`, `/opt`) are mounted read-only; host `/`, home and `/var` are not. The
+  sandbox gets an empty home, `/tmp` and `/run`. Read-only again inside: the `PATH` directories
+  under home, `GOROOT` when it is under home, `~/.rustup`, `~/.dotnet`, pi's install and login
+  (`~/.pi/agent`), `add_dirs` and the prompt files. The worktree is the only writable host
+  directory, and only for steps that edit; anything written elsewhere vanishes with the sandbox.
+  The empty home and `/tmp` are directories on disk (`<state>/agent-sm/sandbox-tmp`), deleted when
+  the session ends and swept on `serve` startup, so a large download does not take RAM the way
+  tmpfs would. The agent environment is an explicit allowlist of harmless variables (`PATH`,
+  `HOME`, locale, terminal and Windows process essentials): API keys such as `OPENCODE_API_KEY`,
+  cloud credentials, tracker tokens and SSH agents are never inherited. The Go module and build
+  caches, Cargo's registry and git caches and NuGet packages: the agent writes only agent-sm's own
+  cache, per job (`<state>/agent-sm/sandbox-cache/jobs/<hash>`), never the host's, so its downloads
+  persist between steps, concurrent sessions never share an overlay upper directory, and it cannot
+  change what the host's checks build with. With bwrap 0.11 or later the host's caches are the
   read-only layer underneath (an overlay), so nothing the host already downloaded is fetched again.
 - **Windows: podman**, image `agent-sm-pi` (`SM_SANDBOX_IMAGE` to change it). Build it once with
   `podman build -t agent-sm-pi sandbox`, adding the project's toolchain with `--build-arg TOOLCHAIN=go`
@@ -177,6 +182,16 @@ or edit issues. The network stays open: pi needs the model provider. The role pr
 answer comes from the last complete assistant turn (`stopReason: "stop"`) and goes through strict
 local JSON validation. Cost is the sum of pi's per-turn `usage.cost.total` in USD; a run with
 unreported cost counts as unknown usage.
+
+### Sandbox credentials
+
+`~/.pi/agent/auth.json` is still mounted read-only into the sandbox and the network is open, so a
+compromised agent session can read (though not rotate) the host's model credentials. This is a
+known remaining gap. The planned credential isolation is a per-job broker or short-lived,
+least-privilege provider token injected by agent-sm, replacing the direct host `auth.json` mount;
+`piAuth()` serializes OAuth refreshes with a mutex until that broker lands. Until then, run
+untrusted repositories only in a disposable environment or with an account/token dedicated to
+that work.
 
 The model catalog in `pi.go` lists the Claude models pi ships, OpenCode Go, the OpenCode CLI catalog
 (`opencode/*`, `nvidia/*`) and the Copilot CLI catalog (`github-copilot/*`). pi only runs a model whose
@@ -367,21 +382,29 @@ the complete history; large installations should compact/split this state before
 
 ## Scripting the server
 
-`serve` is also the API for scripts and agents; the page uses nothing else. Reads are plain
-`GET`s (`/api/graph`, `/api/runs`, `/api/state?issue=N`, `/api/queue`, `/api/issues`). Actions are
-`POST`s with the per-start token in `X-SM-Token`; any local process can read it from the page:
+`serve` is also the API for scripts and agents; the page uses nothing else. Every `/api/*` read
+and write route (including `GET /api/management`) requires authentication. The page bootstraps an
+`HttpOnly; SameSite=Strict` browser session cookie from `GET /` and never embeds the API token in
+HTML. CLI/TUI clients read the `0600` token file under the scratch root
+(`<state>/agent-sm/serve-token`) and send it as `X-SM-Token`; comparisons are constant-time.
 
 ```sh
 B=http://127.0.0.1:8080
-TOK=$(curl -s $B/ | sed -n 's/.*const TOKEN = "\([0-9a-f]*\)".*/\1/p')
+TOK=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/agent-sm/serve-token")
+curl -s -H "X-SM-Token: $TOK" "$B/api/state?issue=42"
 curl -s -X POST -H "X-SM-Token: $TOK" -d '{"issues":[42],"publish":""}' $B/api/run
-curl -s "$B/api/state?issue=42"
 curl -s -X POST -H "X-SM-Token: $TOK" $B/api/stop
 ```
 
 Other actions: `POST /api/dismiss?issue=N`, `/api/diagnose?issue=N`, `/api/diagnosis-issue?issue=N`,
 and the `/api/management/*` routes above. `/api/run` takes the `runRequest` fields in `serve.go`
-and rejects unknown ones. Only localhost `Host`/`Origin` headers are accepted.
+and rejects unknown ones. Only localhost `Host` and exact `http://` `Origin` headers are accepted,
+local mode rejects non-loopback `RemoteAddr` peers, and binding a non-loopback address requires
+explicit TLS (`SM_SERVE_TLS_CERT`/`SM_SERVE_TLS_KEY`). Responses carry CSP,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+The folder browser and repository picker are confined to `SM_ALLOWED_ROOTS` (default: home plus
+configured `add_dirs` and the serve repository) after `filepath.EvalSymlinks`, blocking symlink
+escapes.
 
 ## Run data
 

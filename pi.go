@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -340,11 +341,17 @@ func modelOptions() []string {
 	return piModels
 }
 
+// piAuthMu serializes credential checks and OAuth refreshes across concurrent runs: one refresh
+// rotates the shared auth.json token, so overlapping refreshes could burn it.
+var piAuthMu sync.Mutex
+
 // piAuth checks on the host that model's credentials work, so a dead login fails with the fix
 // named instead of as an empty session. The sandbox mounts auth.json read-only, so pi there cannot
 // save a rotated OAuth refresh token; refreshing here, to outlast the session, keeps that from
 // happening and burning the refresh token.
 func piAuth(ctx context.Context, model string, minutes float64) error {
+	piAuthMu.Lock()
+	defer piAuthMu.Unlock()
 	var r struct{ Status, Provider, AuthType string }
 	out, _ := exec.CommandContext(ctx, "pi", "auth", "check", "--model", model, "--json").Output()
 	if json.Unmarshal(out, &r) != nil || r.Status != "ready" {
