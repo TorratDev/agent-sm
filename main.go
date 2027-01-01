@@ -351,6 +351,9 @@ type Stats struct {
 	T             string         `json:"t"`    // when the session ended, so history can be queried by time
 	RunID         string         `json:"run_id,omitempty"`
 	Attempt       int            `json:"attempt"`
+	Worker        string         `json:"worker,omitempty"`
+	PromptHash    string         `json:"prompt_hash,omitempty"`
+	Visit         int            `json:"visit,omitempty"`
 	Repo          string         `json:"repo"` // which repository the run was in; one stats file holds them all
 	Provider      string         `json:"provider,omitempty"`
 	UsageUnknown  bool           `json:"usage_unknown,omitempty"`
@@ -1248,7 +1251,35 @@ func run(r *Run, s State) Exit {
 			r.Rounds++
 			c.Rounds = r.Rounds
 		}
-		o := r.Step(s).Run(r)
+		step := r.Step(s)
+		model := ""
+		if step.Role != "" {
+			model = stepModel(r.Profile, step)
+		}
+		unit := ""
+		if s == Investigate && c.UnitIdx >= 0 && c.UnitIdx < len(c.Units) {
+			unit = c.Units[c.UnitIdx].ID
+		}
+		stateSpan := r.startStateSpan(step.Name, spanMeta{
+			Model: model,
+			Visit: r.Visits[s],
+			Unit:  unit,
+		})
+		var o Out
+		func() {
+			panicked := true
+			defer func() {
+				if panicked {
+					stateSpan.end(map[string]any{"result": "panic", "ok": false, "panicked": true})
+				}
+			}()
+			o = step.Run(r)
+			panicked = false
+		}()
+		stateSpan.end(map[string]any{
+			"result": o.String(),
+			"ok":     o != Fail && o != Invalid && o != Timeout && o != OverBudget && o != Cancelled && o != Blocked,
+		})
 		saveCtx(r)
 		_ = r.SaveRecord()
 		if !contains(r.Step(s).Outs, o) {
@@ -1293,15 +1324,28 @@ func runMain(sb SandboxConfig) {
 	managementCommand = len(args) > 0 && (args[0] == "issues" || args[0] == "reconcile")
 	if len(os.Args) >= 2 && os.Args[1] == "stats" {
 		path := statsFile()
+		var events [][]byte
 		if len(os.Args) > 2 {
 			path = os.Args[2]
+			if len(os.Args) > 3 {
+				eb, err := os.ReadFile(os.Args[3])
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(2)
+				}
+				events = append(events, eb)
+			} else if eb, err := os.ReadFile(filepath.Join(filepath.Dir(path), "events.jsonl")); err == nil {
+				events = append(events, eb)
+			}
+		} else {
+			events = allEventLogs(scratchRoot())
 		}
 		b, err := os.ReadFile(path)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		fmt.Print(report(b))
+		fmt.Print(report(b, events...))
 		return
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "allow" {

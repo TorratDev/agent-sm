@@ -71,6 +71,8 @@
   .c-line { margin: 2px -6px 0; }
   .c-line svg { display: block; width: 100%; height: auto; overflow: visible; font-family: var(--sans); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .bounce-summary { margin: 8px 0 12px; }
+  .chip.neutral { background: var(--soft); color: var(--ink); }
   .chip { display: inline-flex; gap: 6px; border-radius: 999px; padding: 1px 10px 0; font-size: 12px; font-weight: 600; background: var(--warn-soft); color: var(--warn); white-space: nowrap; }
   .tone-bad .chip { background: var(--bad-soft); color: var(--bad); }
   .chip span { font-weight: 500; }
@@ -271,10 +273,13 @@
 
     <section id="detail" hidden>
       <div class="head"><h2 id="dtitle"></h2><span id="dline"></span><button class="btn close" id="dclose">Close</button></div>
+      <div id="dbounces" class="chips bounce-summary" hidden></div>
       <h3>Steps</h3>
-      <div class="panel tablewrap"><table id="steps"><thead><tr><th class="num">#</th><th>state</th><th>unit</th><th>result</th><th class="num">visit</th><th class="num">run cost</th></tr></thead><tbody></tbody></table></div>
+      <div class="panel tablewrap"><table id="steps"><thead><tr><th class="num">#</th><th>state</th><th>unit</th><th>result</th><th class="num">visit</th><th class="num">time</th><th class="num">run cost</th></tr></thead><tbody></tbody></table></div>
+      <h3>Phases</h3>
+      <div class="panel tablewrap"><table id="phases"><thead><tr><th>phase</th><th>parent</th><th>model</th><th class="num">time</th><th>result</th></tr></thead><tbody></tbody></table></div>
       <h3>Agent sessions</h3>
-      <div class="panel tablewrap"><table id="sessions"><thead><tr><th>state</th><th>unit</th><th>ok</th><th class="num">turns</th><th class="num">min</th><th class="num">tool calls</th><th class="num">denied</th><th class="num">output tok</th><th class="num">cache read</th><th class="num">cache write</th><th class="num">$</th></tr></thead><tbody></tbody></table></div>
+      <div class="panel tablewrap"><table id="sessions"><thead><tr><th>state</th><th>unit</th><th>ok</th><th class="num">turns</th><th class="num">min</th><th class="num">tool calls</th><th class="num">denied</th><th class="num">output tok</th><th class="num">cache read</th><th class="num">cache write</th><th class="num">cache hit</th><th class="num">tok/s</th><th class="num">$</th></tr></thead><tbody></tbody></table></div>
     </section>
   </section>
 
@@ -525,17 +530,55 @@ function renderDetail(data) {
   const st = data.status, ended = (data.events || []).some(e => e.exit);
   $("dline").textContent = !ended && st && st.last_tool ? "last: " + st.last_tool + (st.last_command ? " (" + st.last_command + ")" : "") : "";
   const steps = (data.events || []).filter(e => e.state && e.out), stats = data.stats || [];
+  const phases = data.phases || data.spans || [];
+  const stateSpans = phases.filter(p => p.kind === "state");
+  const bounces = data.bounces || (data.metrics && data.metrics.bounces) || null;
+  const dbounces = $("dbounces");
+  if (bounces) {
+    const fpRuns = data.first_pass_runs || 0, fpOK = data.first_pass_ok || 0;
+    const fpText = fpRuns > 0 ? `${fpOK}/${fpRuns} (${fmt((fpOK * 100) / fpRuns, 0)}%)` : "n/a";
+    const items = [
+      ["first-pass", fpText, "neutral"],
+      ["check→execute", bounces.check_to_execute || 0, bounces.check_to_execute ? "" : "neutral"],
+      ["review→execute", bounces.review_to_execute || 0, bounces.review_to_execute ? "" : "neutral"],
+      ["re-plans", bounces.re_plans || 0, bounces.re_plans ? "" : "neutral"],
+      ["invalid retries", bounces.invalid_retries || 0, bounces.invalid_retries ? "" : "neutral"],
+      ["timeouts", bounces.timeouts || 0, bounces.timeouts ? "" : "neutral"],
+      ["over-budget", bounces.over_budget || 0, bounces.over_budget ? "" : "neutral"],
+    ];
+    dbounces.innerHTML = items.map(([k, v, cls]) => `<span class="chip ${esc(cls)}">${esc(k)} <span>${esc(v)}</span></span>`).join("");
+    dbounces.hidden = false;
+  } else {
+    dbounces.hidden = true;
+    dbounces.innerHTML = "";
+  }
   const inv = stats.filter(s => s.state === "investigate");
-  let ii = 0;
+  let ii = 0, si = 0;
   document.querySelector("#steps tbody").innerHTML = steps.map((e, i) => {
     const unit = e.state === "investigate" ? ((inv[ii++] || {}).unit || "") : "";
     const cls = BAD_OUT.has(e.out) ? "no" : e.out === "more" ? "wait" : "";
-    return `<tr><td class="num sub">${esc(i + 1)}</td><td class="st">${esc(e.state)}</td><td>${esc(unit)}</td><td><span class="out ${esc(cls)}">${esc(e.out)}</span></td><td class="num">${esc(e.visit)}</td><td class="num">$${esc(fmt(e.cost_usd))}</td></tr>`;
-  }).join("") || `<tr><td colspan="6" class="sub">no steps yet</td></tr>`;
+    let ms = e.duration_ms;
+    if (ms == null && si < stateSpans.length && stateSpans[si].phase === e.state) {
+      ms = stateSpans[si++].duration_ms;
+    }
+    const tStr = ms != null ? (ms < 1000 ? `${int(ms)}ms` : dur(ms)) : "-";
+    return `<tr><td class="num sub">${esc(i + 1)}</td><td class="st">${esc(e.state)}</td><td>${esc(unit)}</td><td><span class="out ${esc(cls)}">${esc(e.out)}</span></td><td class="num">${esc(e.visit)}</td><td class="num">${esc(tStr)}</td><td class="num">$${esc(fmt(e.cost_usd))}</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="sub">no steps yet</td></tr>`;
+  document.querySelector("#phases tbody").innerHTML = phases.map(p => {
+    const tStr = p.duration_ms != null ? (p.duration_ms < 1000 ? `${int(p.duration_ms)}ms` : dur(p.duration_ms)) : "-";
+    const resText = p.err ? `${p.result || "err"}: ${p.err}` : (p.result || (p.ok ? "ok" : ""));
+    const cls = p.ok ? "" : "no";
+    return `<tr><td class="st">${esc(p.phase)}</td><td>${esc(p.parent_phase || "-")}</td><td>${esc(p.model || "-")}</td><td class="num">${esc(tStr)}</td><td><span class="out ${esc(cls)}">${esc(resText || "-")}</span></td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="sub">no phase spans recorded</td></tr>`;
   document.querySelector("#sessions tbody").innerHTML = stats.map(s => {
     const calls = Object.values(s.tool_calls || {}).reduce((a, b) => a + b, 0), den = s.permission_denials || 0;
-    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt((s.duration_ms || 0) / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
-  }).join("") || `<tr><td colspan="11" class="sub">no agent sessions recorded</td></tr>`;
+    const cIn = Number(s.input_tokens || 0), cRead = Number(s.cache_read_tokens || 0), cCreate = Number(s.cache_creation_tokens || 0);
+    const cDenom = cIn + cRead + cCreate;
+    const cachePct = cDenom > 0 ? `${fmt((cRead * 100) / cDenom, 1)}%` : "-";
+    const durMs = Number(s.duration_ms || 0), outTok = Number(s.output_tokens || 0);
+    const tokSec = durMs > 0 && outTok > 0 ? fmt(outTok / (durMs / 1000), 1) : "-";
+    return `<tr><td class="st">${esc(s.state)}</td><td>${esc(s.unit || "")}</td><td><span class="out ${s.ok ? "" : "no"}">${s.ok ? "yes" : (s.killed ? "killed" : "no")}</span></td><td class="num">${esc(s.turns)}</td><td class="num">${esc(fmt(durMs / 60000, 1))}</td><td class="num">${esc(calls)}</td><td class="num ${den ? "warnnum" : "sub"}">${esc(den)}</td><td class="num">${esc(int(s.output_tokens))}</td><td class="num">${esc(int(s.cache_read_tokens))}</td><td class="num">${esc(int(s.cache_creation_tokens))}</td><td class="num">${esc(cachePct)}</td><td class="num">${esc(tokSec)}</td><td class="num">${esc(fmt(s.cost_usd))}</td></tr>`;
+  }).join("") || `<tr><td colspan="13" class="sub">no agent sessions recorded</td></tr>`;
 }
 
 function pick(n) {

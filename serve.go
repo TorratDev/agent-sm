@@ -770,6 +770,8 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 			cost = e.Usage
 		}
 		switch {
+		case strings.HasPrefix(e.Event, "span_"):
+			continue
 		case e.Event == "resume":
 			rs.Exit, rs.Ended = "", "" // a resumed run continues after its earlier exit
 		case e.State != "" && e.Out != "":
@@ -860,6 +862,61 @@ func liveState(steps []runStep) (live string) {
 		return "" // the exit event is about to be written
 	}
 	return n.State.String()
+}
+
+type telemetrySummary struct {
+	Phases        []phaseMetric         `json:"phases"`
+	Bounces       bounceCounts          `json:"bounces"`
+	FirstPassOK   int                   `json:"first_pass_ok"`
+	FirstPassRuns int                   `json:"first_pass_runs"`
+	Latency       map[string]latencyAgg `json:"latency,omitempty"`
+}
+
+func runTelemetry(eventsPath string) telemetrySummary {
+	out := telemetrySummary{
+		Phases:  []phaseMetric{},
+		Latency: map[string]latencyAgg{},
+	}
+	if eventsPath == "" {
+		return out
+	}
+	b, err := os.ReadFile(eventsPath)
+	if err != nil {
+		return out
+	}
+	ev := parseEventTelemetry(b)
+	if len(ev.Phases) > 0 {
+		out.Phases = ev.Phases
+	}
+	out.Bounces = ev.Bounces
+	out.FirstPassOK = ev.FirstPassOK
+	out.FirstPassRuns = ev.FirstPassRuns
+	for k, durs := range ev.Latency {
+		agg := computeLatencyAgg(durs)
+		if agg.N > 0 {
+			out.Latency[k.State+"|"+k.Model] = agg
+		}
+	}
+	return out
+}
+
+func statePayload(iss, scratch, events, runIDStr string) map[string]any {
+	var status json.RawMessage
+	if b, err := os.ReadFile(filepath.Join(scratch, "status.json")); err == nil && json.Valid(b) {
+		status = b
+	}
+	tel := runTelemetry(events)
+	return map[string]any{
+		"run_id":          runIDStr,
+		"issue":           iss,
+		"status":          status,
+		"events":          readLines(events, 500),
+		"phases":          tel.Phases,
+		"bounces":         tel.Bounces,
+		"first_pass_ok":   tel.FirstPassOK,
+		"first_pass_runs": tel.FirstPassRuns,
+		"latency":         tel.Latency,
+	}
 }
 
 // serve shows a run live: GET / the page, /api/graph the transitions, /api/state the run so far.
@@ -1029,11 +1086,7 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		if events == "" && scratch != "" {
 			events = filepath.Join(scratch, "events.jsonl")
 		}
-		var status json.RawMessage
-		if b, err := os.ReadFile(filepath.Join(scratch, "status.json")); err == nil && json.Valid(b) {
-			status = b
-		}
-		json.NewEncoder(w).Encode(map[string]any{"run_id": runIDStr, "issue": iss, "status": status, "events": readLines(events, 500)})
+		json.NewEncoder(w).Encode(statePayload(iss, scratch, events, runIDStr))
 	})
 
 	// Starting and stopping runs use a selected local repository and the page's token.

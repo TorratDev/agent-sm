@@ -60,6 +60,14 @@ func withRejection(prompt, rejected string) string {
 }
 
 func agentSessionTree(r *Run, tree PromptTree, out any) (result Out, unreachable bool) {
+	var stateSpan *span
+	if r != nil && r.Telemetry != nil && r.Telemetry.currentParent() == nil {
+		step := r.Step(tree.State)
+		stateSpan = r.startStateSpan(step.Name, spanMeta{Model: stepModel(r.Profile, step)})
+		defer func() {
+			stateSpan.end(map[string]any{"result": result.String(), "ok": result == Ok})
+		}()
+	}
 	var transcript *agentTranscript
 	if r.Profile.Transcripts {
 		var err error
@@ -139,7 +147,13 @@ func checkCommand(r *Run, dir, command string, env ...string) (string, error) {
 	cmd.Env = append(cmd.Env, env...)
 	output := &boundedOutput{limit: 4 << 20}
 	cmd.Stdout, cmd.Stderr = output, output
+	sp := r.startSubphase("checkCommand", spanMeta{})
 	err := cmd.Run()
+	spExtra := map[string]any{"command": command, "ok": err == nil}
+	if err != nil {
+		spExtra["err"] = err.Error()
+	}
+	sp.end(spExtra)
 	ev := map[string]any{"event": "check-command", "command": command, "ok": err == nil}
 	if err != nil {
 		ev["err"] = err.Error()
