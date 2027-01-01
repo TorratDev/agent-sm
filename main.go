@@ -94,12 +94,49 @@ const (
 	Stopped   Exit = "stopped"   // SIGINT or SIGTERM
 )
 
+// StepEffects classifies the side effects a Step may perform.
+type StepEffects uint8
+
+const (
+	EffectReadOnly       StepEffects = 1 << iota // Read-only inspection or local checks
+	EffectAgent                                  // Invokes an LLM agent session
+	EffectWorkspace                              // Mutates files or git state in the worktree
+	EffectTrackerPublish                         // Mutates remote git/PR/issue tracker state
+)
+
+// Has reports whether all flags in mask are set on e.
+func (e StepEffects) Has(mask StepEffects) bool {
+	return e&mask != 0
+}
+
+// String formats StepEffects as a pipe-separated label (e.g. "Agent|Workspace").
+func (e StepEffects) String() string {
+	if e == 0 {
+		return "none"
+	}
+	var parts []string
+	if e&EffectReadOnly != 0 {
+		parts = append(parts, "ReadOnly")
+	}
+	if e&EffectAgent != 0 {
+		parts = append(parts, "Agent")
+	}
+	if e&EffectWorkspace != 0 {
+		parts = append(parts, "Workspace")
+	}
+	if e&EffectTrackerPublish != 0 {
+		parts = append(parts, "TrackerPublish")
+	}
+	return strings.Join(parts, "|")
+}
+
 // Step declares one state in one place: what runs, what it may return and, for an agent step,
 // its role prompt, output schema, tool allow list and model.
 type Step struct {
-	Name string
-	Run  func(*Run) Out
-	Outs []Out // results outside this set panic; next() is tested against it
+	Name    string
+	Run     func(*Run) Out
+	Outs    []Out // results outside this set panic; next() is tested against it
+	Effects StepEffects
 	// Agent steps only (Role != ""):
 	Role   string // prompts/<Role>.md
 	Schema string // JSON schema of the result; must match the struct the step decodes into
@@ -140,34 +177,42 @@ var steps [numSteps]Step
 
 func init() { // not a composite literal at package level: the step functions refer back to steps
 	steps = [numSteps]Step{
-		Prepare: {Name: "prepare", Run: prepare, Outs: []Out{Ok, Blocked, Fail}},
+		Prepare: {Name: "prepare", Run: prepare, Outs: []Out{Ok, Blocked, Fail}, Effects: EffectReadOnly | EffectWorkspace},
 		Plan: {Name: "plan", Run: plan, Outs: []Out{Ok, Direct, Blocked, Split, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "planner", Model: piDecisionModel,
+			Effects: EffectAgent,
+			Role:    "planner", Model: piDecisionModel,
 			Schema: `{"type":"object","properties":{"status":{"enum":["plan","blocked"]},"objective":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"points_derived":{"type":"boolean"},"files":{"type":"array","items":{"type":"string"},"minItems":1},"verification":{"type":"string"},"needs_investigation":{"type":"boolean"},"fits_one_pr":{"type":"boolean"},"units":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"parallel":{"type":"boolean"}},"required":["id","title","points"],"additionalProperties":false},"maxItems":12}},"required":["status","objective","points","points_derived","files","verification","needs_investigation","fits_one_pr","units"],"additionalProperties":false}`},
 		Investigate: {Name: "investigate", Run: investigate, Outs: []Out{Ok, More, Blocked, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "investigator", Model: "anthropic/claude-sonnet-5-5", // deepseek-v4.1-flash gave invalid JSON (run #612)
+			Effects: EffectAgent,
+			Role:    "investigator", Model: "anthropic/claude-sonnet-5-5", // deepseek-v4.1-flash gave invalid JSON (run #612)
 			Schema: `{"type":"object","properties":{"status":{"enum":["evidence","blocked"]},"evidence":{"type":"string"},"handoff":{"type":"string"}},"required":["status","evidence"],"additionalProperties":false}`},
 		Execute: {Name: "execute", Run: execute, Outs: []Out{Ok, Blocked, Fail, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "executor", Model: piWorkModel,
+			Effects: EffectAgent | EffectWorkspace,
+			Role:    "executor", Model: piWorkModel,
 			Schema: `{"type":"object","properties":{"status":{"enum":["done","partial","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}`,
 			Edit:   true},
-		Check: {Name: "check", Run: check, Outs: []Out{Pass, Fail}},
+		Check: {Name: "check", Run: check, Outs: []Out{Pass, Fail}, Effects: EffectReadOnly},
 		Review: {Name: "review", Run: review, Outs: []Out{Pass, Fail, Split, Escalate, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "reviewer", Model: piDecisionModel,
+			Effects: EffectAgent,
+			Role:    "reviewer", Model: piDecisionModel,
 			Schema: reviewSchema},
-		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled, ReReview}},
+		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled, ReReview}, Effects: EffectWorkspace | EffectTrackerPublish},
 		Summarize: {Name: "summarize", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "summarizer", Model: piWorkModel,
+			Effects: EffectAgent,
+			Role:    "summarizer", Model: piWorkModel,
 			Schema: `{"type":"object","properties":{"body":{"type":"string"}},"required":["body"],"additionalProperties":false}`},
 		Diagnose: {Name: "diagnose", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "auditor", Model: piDecisionModel,
+			Effects: EffectAgent,
+			Role:    "auditor", Model: piDecisionModel,
 			Schema: `{"type":"object","properties":{"cause":{"type":"string"},"fix":{"type":"string"},"kind":{"enum":["bug","follow-up"]},"title":{"type":"string"},"body":{"type":"string"}},"required":["cause","fix","kind","title","body"],"additionalProperties":false}`},
 		Resolve: {Name: "resolve", Outs: []Out{Ok, Blocked, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "resolver", Model: piWorkModel, // merging two edits of one file is a small text job
+			Effects: EffectAgent | EffectWorkspace,
+			Role:    "resolver", Model: piWorkModel, // merging two edits of one file is a small text job
 			Schema: `{"type":"object","properties":{"status":{"enum":["resolved","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}`,
 			Edit:   true},
 		Distill: {Name: "distill", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
-			Role: "distiller", Model: piDecisionModel,
+			Effects: EffectAgent,
+			Role:    "distiller", Model: piDecisionModel,
 			Tools:  "read,grep,find,ls",
 			Schema: `{"type":"object","properties":{"status":{"enum":["proposals","none","blocked"]},"proposals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"target":{"type":"string"},"action":{"enum":["add","update","remove"]},"rationale":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"},"minItems":1},"proposed_text":{"type":"string"}},"required":["id","target","action","rationale","evidence","proposed_text"],"additionalProperties":false}}},"required":["status","proposals"],"additionalProperties":false}`},
 	}
@@ -1418,17 +1463,33 @@ func saveCtx(r *Run) {
 	_ = saveCtxAtomic(r.scratchDir, r.Ctx)
 }
 
-// resume loads the Ctx and RunRecord an earlier run of this issue saved and returns the state to start from.
-// Paths, publish level and Ghidra copy come from this invocation, not the file.
-// shortcut: retry limits start again and the working tree is trusted as it is; add a tree check
-// if resumed runs start from the wrong files.
+func isGitRepo(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func parseStateName(name string) (State, bool) {
+	for s := State(0); s < numStates; s++ {
+		if steps[s].Name == name {
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+// resume loads the Ctx and RunRecord an earlier run of this issue saved, verifies identity,
+// branch, tree/diff/prompt hashes, and restores Visits/Rounds before returning the start state.
 func resume(r *Run, from string) (State, error) {
 	c := r.Ctx
 	rec, err := LoadRunRecord(r.scratchDir)
 	if err != nil {
 		return 0, fmt.Errorf("nothing to resume: %v", err)
 	}
-	if rec.Issue != r.ID.Issue || rec.Attempt != r.ID.Attempt || (r.ID.Repo != "" && rec.Repo != r.ID.Repo) {
+	if rec.Issue != r.ID.Issue || rec.Attempt != r.ID.Attempt || (r.ID.Repo != "" && rec.Repo != r.ID.Repo) ||
+		(!rec.EffectiveIssueRef().IsZero() && !r.ID.EffectiveIssueRef().IsZero() && !rec.EffectiveIssueRef().Equal(r.ID.EffectiveIssueRef())) {
 		return 0, fmt.Errorf("run.json is for (%s, #%d, attempt %d), not (%s, #%d, attempt %d)",
 			rec.Repo, rec.Issue, rec.Attempt, r.ID.Repo, r.ID.Issue, r.ID.Attempt)
 	}
@@ -1443,12 +1504,80 @@ func resume(r *Run, from string) (State, error) {
 	if saved.Issue != c.Issue {
 		return 0, fmt.Errorf("ctx.json is for issue %d, not %d", saved.Issue, c.Issue)
 	}
-	saved.Repo, saved.Scratch, saved.Level, saved.Ghidra = c.Repo, c.Scratch, c.Level, c.Ghidra
+	if !saved.EffectiveIssueRef().IsZero() && !r.ID.EffectiveIssueRef().IsZero() && !saved.EffectiveIssueRef().Equal(r.ID.EffectiveIssueRef()) {
+		return 0, fmt.Errorf("ctx.json is for issue %s, not %s", saved.EffectiveIssueRef().String(), r.ID.EffectiveIssueRef().String())
+	}
+	if saved.Repo != "" && c.Repo != "" && canonicalMainRepo(saved.Repo) != canonicalMainRepo(c.Repo) {
+		return 0, fmt.Errorf("ctx.json is for repo %s, not %s", saved.Repo, c.Repo)
+	}
+	branch := c.Branch
+	if branch == "" {
+		branch = saved.Branch
+	}
+	if branch == "" {
+		branch = rec.Branch
+	}
+	saved.Repo, saved.Scratch, saved.Level, saved.Ghidra, saved.Branch = c.Repo, c.Scratch, c.Level, c.Ghidra, branch
 	*c = saved
 	r.Record = rec
+
+	if c.Branch != "" || isGitRepo(c.Repo) {
+		if err := checkRunBranch(r); err != nil {
+			return 0, err
+		}
+	}
+
+	// Verify frozen prompt manifest if present or explicitly expected.
+	manifestPath := filepath.Join(r.scratchDir, "manifest.json")
+	if _, statErr := os.Stat(manifestPath); statErr == nil || r.ExpectedManifestHash != "" {
+		m, err := ensurePromptManifest(r)
+		if err != nil {
+			return 0, fmt.Errorf("resume manifest check: %w", err)
+		}
+		if r.ExpectedManifestHash != "" && m.ManifestHash != r.ExpectedManifestHash {
+			return 0, fmt.Errorf("stale manifest hash: got %s, want %s", m.ManifestHash, r.ExpectedManifestHash)
+		}
+	}
+
+	// Verify candidate/expected tree hash against the working tree when in a git repo.
+	if isGitRepo(c.Repo) && (rec.CandidateTree != "" || r.ExpectedTreeHash != "") {
+		wantTree := r.ExpectedTreeHash
+		if wantTree == "" {
+			wantTree = rec.CandidateTree
+		}
+		if rec.CandidateTree != "" && r.ExpectedTreeHash != "" && rec.CandidateTree != r.ExpectedTreeHash {
+			return 0, fmt.Errorf("stale candidate tree hash: got %s, want %s", rec.CandidateTree, r.ExpectedTreeHash)
+		}
+		headTree, headOK := git(r, "rev-parse", "HEAD^{tree}")
+		wtTree, wtOK := git(r, "write-tree")
+		if (!headOK || headTree != wantTree) && (!wtOK || wtTree != wantTree) {
+			return 0, fmt.Errorf("working tree hash mismatch (head=%q, index=%q, want=%q)", headTree, wtTree, wantTree)
+		}
+	} else if r.ExpectedTreeHash != "" && rec.CandidateTree != r.ExpectedTreeHash {
+		return 0, fmt.Errorf("stale candidate tree hash: got %s, want %s", rec.CandidateTree, r.ExpectedTreeHash)
+	}
+
+	// Verify diff artifact / hash integrity when recorded.
+	if rec.DiffArtifact != "" {
+		if err := verifyDiffArtifact(r.scratchDir, rec.DiffArtifact, rec.DiffHash); err != nil {
+			return 0, fmt.Errorf("resume diff check: %w", err)
+		}
+	} else if rec.DiffHash != "" && saved.Diff != "" {
+		if got := sha256Hex([]byte(saved.Diff)); got != rec.DiffHash {
+			return 0, fmt.Errorf("ctx.json diff hash mismatch: got %s, want %s", got, rec.DiffHash)
+		}
+	}
+
 	r.Rounds = max(rec.Rounds, saved.Rounds)
 	c.Rounds = r.Rounds
 	r.Visits = [numStates]int{}
+	if !r.ResetVisits && len(rec.Visits) > 0 {
+		for s := State(0); s < numStates; s++ {
+			if v, ok := rec.Visits[steps[s].Name]; ok && v > 0 {
+				r.Visits[s] = v
+			}
+		}
+	}
 	r.Budget.Seed(saved.Cost, saved.CostUnknown)
 	for s := Plan; s < numStates; s++ { // prepare is a normal run
 		if s.String() == from {
@@ -1519,6 +1648,10 @@ func run(r *Run, s State) Exit {
 		}
 		if n.Exit != "" {
 			return n.Exit
+		}
+		if r.HasStopAfter && s == r.StopAfter {
+			r.Event(map[string]any{"event": "stop-after-state", "state": r.Step(s).Name, "out": o.String(), "next_state": n.State.String()})
+			return Ready
 		}
 		s = n.State
 	}
@@ -1715,12 +1848,62 @@ func runMain(sb SandboxConfig) {
 		fmt.Println(allowJSON(b))
 		return
 	}
-	from := "" // agent-sm <repo-dir> <issue-number> --from <state>: resume from the saved ctx.json
-	if len(os.Args) == 5 && os.Args[3] == "--from" {
-		from, os.Args = os.Args[4], os.Args[:3]
+	var (
+		from, stopAfter, expectedManifest, expectedTree, idempotencyKey string
+		confirmReplay, dryRunReplay                                     bool
+	)
+	if len(os.Args) >= 3 {
+		rest := os.Args[3:]
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--from":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "--from requires a state")
+					os.Exit(2)
+				}
+				from = rest[i+1]
+				i++
+			case "--stop-after":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "--stop-after requires a state")
+					os.Exit(2)
+				}
+				stopAfter = rest[i+1]
+				i++
+			case "--expected-manifest-hash":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "--expected-manifest-hash requires a hash")
+					os.Exit(2)
+				}
+				expectedManifest = rest[i+1]
+				i++
+			case "--expected-tree-hash":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "--expected-tree-hash requires a hash")
+					os.Exit(2)
+				}
+				expectedTree = rest[i+1]
+				i++
+			case "--idempotency-key":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "--idempotency-key requires a value")
+					os.Exit(2)
+				}
+				idempotencyKey = rest[i+1]
+				i++
+			case "--confirm":
+				confirmReplay = true
+			case "--dry-run":
+				dryRunReplay = true
+			default:
+				fmt.Fprintf(os.Stderr, "unknown flag %q\n", rest[i])
+				os.Exit(2)
+			}
+		}
+		os.Args = os.Args[:3]
 	}
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-sm <repo-dir> <issue-number> [--from <state>] | agent-sm stats|allow [file] | agent-sm serve [--repo DIR] [issue] [addr]  (SM_PUBLISH=pr|merge to push, open PRs, merge)")
+		fmt.Fprintln(os.Stderr, "usage: agent-sm <repo-dir> <issue-number> [--from <state> [--stop-after <state>] [--confirm|--dry-run]] | agent-sm stats|allow [file] | agent-sm serve [--repo DIR] [issue] [addr]  (SM_PUBLISH=pr|merge to push, open PRs, merge)")
 		os.Exit(2)
 	}
 	n, err := strconv.Atoi(os.Args[2])
@@ -1770,12 +1953,27 @@ func runMain(sb SandboxConfig) {
 	if v := os.Getenv("SM_GHIDRA_COPY"); prof.Legacy && v != "" {
 		c.Ghidra = v
 	}
+	var stopState State
+	var hasStop bool
+	if stopAfter != "" {
+		st, ok := parseStateName(stopAfter)
+		if !ok || st < Plan {
+			fmt.Fprintf(os.Stderr, "--stop-after must be one of: %s\n", strings.Join(stateNames()[Plan:], ", "))
+			os.Exit(2)
+		}
+		stopState, hasStop = st, true
+	}
 	r, err := NewRun(runID, prof, rootCtx, RunOptions{
-		Ctx:        c,
-		Events:     evWriter,
-		Stats:      NewStatsWriter(statsFile(), runID),
-		Sandbox:    sb,
-		ScratchDir: scratch,
+		Ctx:                  c,
+		Events:               evWriter,
+		Stats:                NewStatsWriter(statsFile(), runID),
+		Sandbox:              sb,
+		ScratchDir:           scratch,
+		StopAfter:            stopState,
+		HasStopAfter:         hasStop,
+		ResetVisits:          os.Getenv("SM_REPLAY_RESET_VISITS") == "1",
+		ExpectedManifestHash: expectedManifest,
+		ExpectedTreeHash:     expectedTree,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -1795,21 +1993,29 @@ func runMain(sb SandboxConfig) {
 	}
 	start := Prepare
 	if from != "" {
-		if start, err = resume(r, from); err == nil {
-			// prepare is skipped, so its branch must already be checked out
-			expectedBranch := "sm/issue-" + strconv.Itoa(n)
-			if c.Branch != "" {
-				expectedBranch = c.Branch
-			}
-			if cur, _ := r.Sh(c.Repo, "git", "rev-parse", "--abbrev-ref", "HEAD"); strings.TrimSpace(cur) != expectedBranch {
-				err = fmt.Errorf("%s is not on branch %s", c.Repo, expectedBranch)
-			}
-		}
-		if err != nil {
+		if start, err = resume(r, from); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		r.Event(map[string]any{"event": "resume", "from": from})
+		st := r.Step(start)
+		if dryRunReplay {
+			out, _ := json.MarshalIndent(map[string]any{
+				"dry_run":          true,
+				"start_state":      st.Name,
+				"stop_after_state": stopAfter,
+				"effects":          st.Effects.String(),
+				"run_id":           r.ID.String(),
+				"branch":           r.Ctx.Branch,
+				"manifest_hash":    r.manifestHash(),
+			}, "", "  ")
+			fmt.Println(string(out))
+			return
+		}
+		if (st.Effects.Has(EffectWorkspace) || st.Effects.Has(EffectTrackerPublish)) && !confirmReplay && os.Getenv("SM_REPLAY_CONFIRMED") != "1" {
+			fmt.Fprintf(os.Stderr, "refusing to resume %s (%s) without --confirm\n", st.Name, st.Effects.String())
+			os.Exit(2)
+		}
+		r.Event(map[string]any{"event": "resume", "from": from, "stop_after": stopAfter, "idempotency_key": idempotencyKey})
 	}
 	exit := run(r, start)
 	followUp(r, exit)

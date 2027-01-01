@@ -40,6 +40,18 @@ type Job struct {
 	RevisionNote     string   `json:"revision_note,omitempty"`
 	AllowScopeChange bool     `json:"allow_scope_change,omitempty"`
 	PR               string   `json:"pr,omitempty"`
+	// Replay fields (when ReplayOf != ""):
+	StartState           string         `json:"start_state,omitempty"`
+	StopAfterState       string         `json:"stop_after_state,omitempty"`
+	ReplayOf             string         `json:"replay_of,omitempty"`
+	BudgetPolicy         string         `json:"budget_policy,omitempty"`
+	BudgetExtend         float64        `json:"budget_extend,omitempty"`
+	CtxPatch             map[string]any `json:"ctx_patch,omitempty"`
+	DryRun               bool           `json:"dry_run,omitempty"`
+	Confirm              bool           `json:"confirm,omitempty"`
+	IdempotencyKey       string         `json:"idempotency_key,omitempty"`
+	ExpectedManifestHash string         `json:"expected_manifest_hash,omitempty"`
+	ExpectedTreeHash     string         `json:"expected_tree_hash,omitempty"`
 }
 
 // EffectiveIssueRef returns the canonical IssueRef for j, falling back to GitHub integer Issue.
@@ -121,19 +133,57 @@ func (r *Runner) Enqueue(jobs []Job) {
 	}
 }
 
-// next is the index of the first queued job whose (repo, issue) is not running, or -1. Holds r.mu.
-func (r *Runner) next() int {
-	for i, j := range r.queue {
-		repo := j.Repo
-		if repo == "" {
-			repo = r.repo
+func (r *Runner) jobsConflict(a, b *Job) bool {
+	ar := a.Repo
+	if ar == "" {
+		ar = r.repo
+	}
+	br := b.Repo
+	if br == "" {
+		br = r.repo
+	}
+	if a.Issue > 0 && b.Issue > 0 && a.Issue == b.Issue && ar == br {
+		return true
+	}
+	if a.Worktree != "" && b.Worktree != "" && filepath.Clean(a.Worktree) == filepath.Clean(b.Worktree) {
+		return true
+	}
+	if a.PR != "" && b.PR != "" && a.PR == b.PR {
+		return true
+	}
+	if a.ReplayOf != "" && b.ReplayOf != "" && a.ReplayOf == b.ReplayOf {
+		return true
+	}
+	return false
+}
+
+// HasActiveLock reports whether any queued or running job conflicts with the given issue, worktree, PR, or replay source.
+func (r *Runner) HasActiveLock(repo string, issue int, worktree, pr, replayOf string) bool {
+	if r == nil {
+		return false
+	}
+	probe := &Job{Repo: repo, Issue: issue, Worktree: worktree, PR: pr, ReplayOf: replayOf}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, x := range r.running {
+		if r.jobsConflict(x, probe) {
+			return true
 		}
+	}
+	for i := range r.queue {
+		if r.jobsConflict(&r.queue[i], probe) {
+			return true
+		}
+	}
+	return false
+}
+
+// next is the index of the first queued job that does not conflict with any running job, or -1. Holds r.mu.
+func (r *Runner) next() int {
+	for i := range r.queue {
+		j := &r.queue[i]
 		if !slices.ContainsFunc(r.running, func(x *Job) bool {
-			xr := x.Repo
-			if xr == "" {
-				xr = r.repo
-			}
-			return x.Issue == j.Issue && xr == repo
+			return r.jobsConflict(x, j)
 		}) {
 			return i
 		}
@@ -415,6 +465,10 @@ func (r *Runner) runOne(j *Job) {
 	p := r.effectiveProfile()
 	if j.Profile != nil {
 		p = *j.Profile
+	}
+	if j.ReplayOf != "" {
+		r.runReplay(j, p)
+		return
 	}
 	if j.IsRevision {
 		scratch := j.scratch()

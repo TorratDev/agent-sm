@@ -377,30 +377,40 @@ type RunOptions struct {
 	Sandbox      SandboxConfig
 	Record       *RunRecord
 	AttemptID    string
-	ScratchDir   string
-	AgentScratch string
-	Rounds       int
+	ScratchDir           string
+	AgentScratch         string
+	Rounds               int
+	StopAfter            State
+	HasStopAfter         bool
+	ResetVisits          bool
+	ExpectedManifestHash string
+	ExpectedTreeHash     string
 }
 
 // Run owns all per-run execution state, replacing package globals.
 type Run struct {
-	ID           RunID
-	AttemptID    string
-	Profile      Profile
-	Ctx          *Ctx
-	Root         context.Context
-	Events       *EventWriter
-	Stats        *StatsWriter
-	Budget       *Budget
-	Visits       [numStates]int
-	Rounds       int
-	Steps        *StepTable
-	Sandbox      SandboxConfig
-	Record       *RunRecord
-	Telemetry    *tracer
-	recordMu     sync.RWMutex
-	Manifest     *PromptManifest
-	Notes        map[string]string
+	ID                   RunID
+	AttemptID            string
+	Profile              Profile
+	Ctx                  *Ctx
+	Root                 context.Context
+	Events               *EventWriter
+	Stats                *StatsWriter
+	Budget               *Budget
+	Visits               [numStates]int
+	Rounds               int
+	Steps                *StepTable
+	Sandbox              SandboxConfig
+	Record               *RunRecord
+	Telemetry            *tracer
+	recordMu             sync.RWMutex
+	Manifest             *PromptManifest
+	Notes                map[string]string
+	StopAfter            State
+	HasStopAfter         bool
+	ResetVisits          bool
+	ExpectedManifestHash string
+	ExpectedTreeHash     string
 	scratchDir       string
 	agentScratch     string
 	unitScratchMu    sync.Mutex
@@ -481,8 +491,13 @@ func NewRun(id RunID, p Profile, root context.Context, opts RunOptions) (*Run, e
 		Rounds:       rounds,
 		Steps:        st,
 		Sandbox:      opts.Sandbox,
-		Record:       rec,
-		scratchDir:   scratchDir,
+		Record:               rec,
+		StopAfter:            opts.StopAfter,
+		HasStopAfter:         opts.HasStopAfter,
+		ResetVisits:          opts.ResetVisits,
+		ExpectedManifestHash: opts.ExpectedManifestHash,
+		ExpectedTreeHash:     opts.ExpectedTreeHash,
+		scratchDir:           scratchDir,
 		agentScratch: agentScratch,
 		unitScratch:  map[string]string{},
 	}

@@ -494,6 +494,8 @@ func registerRunAPI(mux *http.ServeMux, root string, cache *runsCache, runnerFor
 					"run_id":    id.String(),
 					"cancelled": true,
 				})
+			case "replay":
+				handleRunReplay(w, r, id, dir, root, runnerFor, authValid)
 			default:
 				http.NotFound(w, r)
 			}
