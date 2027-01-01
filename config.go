@@ -8,10 +8,76 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// ReviewPanel configures an optional multi-model cross-review panel for the Review state.
+type ReviewPanel struct {
+	Reviewers      []Reviewer `json:"reviewers,omitempty"`
+	Quorum         int        `json:"quorum,omitempty"`
+	MaxParallel    int        `json:"max_parallel,omitempty"`
+	ReconcileModel string     `json:"reconcile_model,omitempty"`
+}
+
+// Reviewer defines one specialized reviewer in a ReviewPanel.
+type Reviewer struct {
+	Name  string `json:"name"`
+	Model string `json:"model,omitempty"`
+	Lens  string `json:"lens"`
+}
+
+var reviewerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+func validReviewLens(lens string) bool {
+	switch lens {
+	case "correctness", "contracts", "simplicity", "security":
+		return true
+	default:
+		return false
+	}
+}
+
+func (rp ReviewPanel) validate() error {
+	if rp.ReconcileModel != "" && !modelRe.MatchString(rp.ReconcileModel) {
+		return fmt.Errorf("invalid review.reconcile_model %q", rp.ReconcileModel)
+	}
+	if len(rp.Reviewers) == 0 {
+		if rp.Quorum != 0 {
+			return fmt.Errorf("review.quorum requires review.reviewers")
+		}
+		if rp.MaxParallel < 0 || rp.MaxParallel > 3 {
+			return fmt.Errorf("review.max_parallel must be between 0 and 3")
+		}
+		return nil
+	}
+	seen := make(map[string]bool, len(rp.Reviewers))
+	for i, rev := range rp.Reviewers {
+		if !reviewerNameRe.MatchString(rev.Name) {
+			return fmt.Errorf("review.reviewers[%d].name %q must match %s", i, rev.Name, reviewerNameRe.String())
+		}
+		key := strings.ToLower(rev.Name)
+		if seen[key] {
+			return fmt.Errorf("duplicate review.reviewers name %q", rev.Name)
+		}
+		seen[key] = true
+		if !validReviewLens(rev.Lens) {
+			return fmt.Errorf("review.reviewers[%d].lens %q must be correctness, contracts, simplicity, or security", i, rev.Lens)
+		}
+		if rev.Model != "" && !modelRe.MatchString(rev.Model) {
+			return fmt.Errorf("invalid review.reviewers[%d].model %q", i, rev.Model)
+		}
+	}
+	if rp.Quorum < 0 || rp.Quorum > len(rp.Reviewers) {
+		return fmt.Errorf("review.quorum must be between 0 and %d", len(rp.Reviewers))
+	}
+	if rp.MaxParallel < 0 || rp.MaxParallel > 3 {
+		return fmt.Errorf("review.max_parallel must be between 0 and 3")
+	}
+	return nil
+}
 
 // Profile is trusted operator configuration, never discovered in a target checkout.
 type Profile struct {
@@ -34,6 +100,7 @@ type Profile struct {
 	Base           string              `json:"base"`
 	Jira           JiraConfig          `json:"jira,omitempty"`
 	Management     ManagementConfig    `json:"management,omitempty"`
+	Review         ReviewPanel         `json:"review,omitempty"`
 	Transcripts    bool                `json:"transcripts"`
 	Concurrency    int                 `json:"concurrency,omitempty"` // queued issues `serve` runs at once; 0 or 1 is one at a time
 }
@@ -351,6 +418,9 @@ func (p Profile) validateFor(managementOnly bool) error {
 	}
 	if !validBase(p.Base) {
 		return fmt.Errorf("base must be origin/<branch> or a local branch name")
+	}
+	if err := p.Review.validate(); err != nil {
+		return err
 	}
 	if err := p.Jira.validate(); err != nil {
 		return err

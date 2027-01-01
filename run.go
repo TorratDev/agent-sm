@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -350,10 +351,11 @@ type Run struct {
 	recordMu     sync.RWMutex
 	Manifest     *PromptManifest
 	Notes        map[string]string
-	scratchDir    string
-	agentScratch  string
-	unitScratch   map[string]string
-	distillBundle string
+	scratchDir       string
+	agentScratch     string
+	unitScratch      map[string]string
+	distillBundle    string
+	sessionSequencer atomic.Uint64
 }
 
 // NewRun constructs an isolated Run for id and profile.
@@ -443,6 +445,19 @@ func (r *Run) Step(s State) Step {
 		return r.Steps[s]
 	}
 	return steps[s]
+}
+
+// nextStatsID returns a unique, race-free identifier for a session Stats record.
+func (r *Run) nextStatsID(worker string) string {
+	w := sanitizeWorkerName(worker)
+	if w == "" {
+		w = "agent"
+	}
+	if r == nil {
+		return w + "-1"
+	}
+	seq := r.sessionSequencer.Add(1)
+	return fmt.Sprintf("%s-%d", w, seq)
 }
 
 func (r *Run) manifestHash() string {

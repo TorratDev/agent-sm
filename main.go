@@ -152,7 +152,7 @@ func init() { // not a composite literal at package level: the step functions re
 		Check: {Name: "check", Run: check, Outs: []Out{Pass, Fail}},
 		Review: {Name: "review", Run: review, Outs: []Out{Pass, Fail, Split, Escalate, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "reviewer", Model: piDecisionModel,
-			Schema: `{"type":"object","properties":{"verdict":{"enum":["PASS","REVISE","SPLIT","ESCALATE"]},"reasons":{"type":"array","items":{"type":"string"}},"remaining":{"type":"array","items":{"type":"string"}}},"required":["verdict","reasons"],"additionalProperties":false}`},
+			Schema: reviewSchema},
 		Publish: {Name: "publish", Run: publish, Outs: []Out{Ok, Blocked, Fail, Cancelled, ReReview}},
 		Summarize: {Name: "summarize", Outs: []Out{Ok, Invalid, Timeout, OverBudget, Cancelled},
 			Role: "summarizer", Model: piWorkModel,
@@ -331,6 +331,9 @@ type Ctx struct {
 	Proposal        *WorkPlan
 	ManagementError string
 	Comments        string
+	ReviewOutcomes  []ReviewOutcome `json:"review_outcomes,omitempty"`
+	ReviewNits      []ReviewFinding `json:"review_nits,omitempty"`
+	ReviewVerdict   string          `json:"review_verdict,omitempty"`
 }
 
 // gitOutput runs git with stdout separated from stderr, so warnings never pollute -z path lists.
@@ -357,9 +360,14 @@ func tail(s string, n int) string {
 // (default stats.jsonl under the run history) and echoed in the step log.
 type Stats struct {
 	T             string         `json:"t"`    // when the session ended, so history can be queried by time
+	ID            string         `json:"id,omitempty"`
 	RunID         string         `json:"run_id,omitempty"`
 	Attempt       int            `json:"attempt"`
 	Worker        string         `json:"worker,omitempty"`
+	Reviewer      string         `json:"reviewer,omitempty"`
+	Lens          string         `json:"lens,omitempty"`
+	Round         int            `json:"round,omitempty"`
+	Verdict       string         `json:"verdict,omitempty"`
 	PromptHash    string         `json:"prompt_hash,omitempty"`
 	Visit         int            `json:"visit,omitempty"`
 	Repo          string         `json:"repo"` // which repository the run was in; one stats file holds them all
@@ -1081,97 +1089,6 @@ func check(r *Run) Out {
 	})
 	r.Event(map[string]any{"event": "check", "candidate_tree": candidate, "diff_hash": diffHash, "diff_bytes": len(diff), "diff_artifact": diffArtifact})
 	return Pass
-}
-
-func review(r *Run) Out {
-	c := r.Ctx
-	var res struct {
-		Verdict   string
-		Reasons   []string
-		Remaining []string // on PASS: work the issue asked for that this PR leaves open
-	}
-	extra := taskText(c) + "\nChecks: all passed. Judge any WARN lines in the check slot."
-	if c.LastRevise != "" {
-		extra += "\nRe-review: confirm each requested change in the feedback slot was made."
-	}
-	untrusted := map[string]string{
-		"summary":  c.Summary,
-		"evidence": c.Evidence,
-		"check":    c.CheckOut,
-		"feedback": c.LastRevise,
-		"diff":     c.Diff,
-	}
-	if o := agentPrompt(r, Review, dispatchInput(r, Review, extra, untrusted), &res); o != Ok {
-		_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
-		return o
-	}
-	out := applyReviewResult(r, res.Verdict, res.Reasons, res.Remaining)
-	if out == Pass {
-		var candidate string
-		r.recordMu.RLock()
-		if r.Record != nil {
-			candidate = r.Record.CandidateTree
-		}
-		r.recordMu.RUnlock()
-		if c.Branch != "" {
-			if err := checkRunBranch(r); err != nil {
-				c.Feedback = "branch changed during review: " + err.Error()
-				_ = r.UpdateRecord(func(rec *RunRecord) { rec.CandidateTree = ""; rec.ReviewedTree = "" })
-				r.Event(map[string]any{"event": "review-tree-mismatch", "err": err.Error()})
-				return Fail
-			}
-		}
-		treeNow, err := r.Sh(c.Repo, "git", "write-tree")
-		treeNow = strings.TrimSpace(treeNow)
-		if candidate == "" || err != nil || treeNow != candidate {
-			c.Feedback = "candidate tree changed or missing during review; re-check required"
-			_ = r.UpdateRecord(func(rec *RunRecord) {
-				rec.CandidateTree = ""
-				rec.ReviewedTree = ""
-				rec.DiffArtifact = ""
-				rec.DiffHash = ""
-			})
-			r.Event(map[string]any{"event": "review-tree-mismatch", "candidate_tree": candidate, "actual_tree": treeNow})
-			return Fail
-		}
-		_ = r.UpdateRecord(func(rec *RunRecord) {
-			rec.ReviewedTree = candidate
-		})
-		r.Event(map[string]any{"event": "review-pass", "candidate_tree": candidate, "reviewed_tree": candidate})
-	} else {
-		_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
-	}
-	return out
-}
-
-// applyReviewResult applies a reviewer verdict to Ctx and returns the step's outcome.
-func applyReviewResult(r *Run, verdict string, reasons, remaining []string) Out {
-	c := r.Ctx
-	c.Verdict = strings.Join(reasons, "; ")
-	switch verdict {
-	case "PASS":
-		// An executor "partial" must never be silently cleared: a PASS with no remaining list
-		// fails validation, preserving Partial so the retry must list what is still open.
-		if c.Partial && len(remaining) == 0 {
-			c.rejected = "executor reported partial work: PASS must list the remaining work in remaining"
-			r.Event(map[string]any{"event": "invalid-result", "err": c.rejected})
-			return Invalid
-		}
-		// Otherwise the reviewer's list wins: open items after a "done" get a follow-up.
-		c.Partial = len(remaining) > 0
-		if c.Partial {
-			c.Feedback = "- " + strings.Join(remaining, "\n- ")
-		}
-		return Pass
-	case "SPLIT":
-		c.Feedback = "review (SPLIT):\n- " + strings.Join(reasons, "\n- ")
-		return Split
-	case "ESCALATE":
-		return Escalate
-	}
-	c.Feedback = "review (REVISE):\n- " + strings.Join(reasons, "\n- ")
-	c.LastRevise = "- " + strings.Join(reasons, "\n- ")
-	return Fail
 }
 
 func contains(l []Out, o Out) bool {
