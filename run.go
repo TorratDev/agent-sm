@@ -193,7 +193,7 @@ func (w *EventWriter) Emit(kv map[string]any) error {
 	for k, v := range kv {
 		cp[k] = v
 	}
-	cp["t"] = time.Now().UTC().Format(time.RFC3339)
+	cp["t"] = time.Now().UTC().Format(time.RFC3339Nano)
 	if w.runID.Issue > 0 || w.runID.Repo != "" {
 		cp["run_id"] = w.runID.String()
 		cp["repo"] = w.runID.Repo
@@ -255,6 +255,9 @@ func (w *StatsWriter) Write(st *Stats) error {
 	}
 	cp := *st
 	cp.T = time.Now().UTC().Format(time.RFC3339)
+	if cp.Worker == "" {
+		cp.Worker = workerLabel()
+	}
 	if w.runID.Issue > 0 || w.runID.Repo != "" {
 		cp.RunID = w.runID.String()
 		cp.Attempt = w.runID.Attempt
@@ -343,6 +346,7 @@ type Run struct {
 	Steps        *StepTable
 	Sandbox      SandboxConfig
 	Record       *RunRecord
+	Telemetry    *tracer
 	recordMu     sync.RWMutex
 	Manifest     *PromptManifest
 	Notes        map[string]string
@@ -411,7 +415,7 @@ func NewRun(id RunID, p Profile, root context.Context, opts RunOptions) (*Run, e
 			Rounds:        rounds,
 		}
 	}
-	return &Run{
+	runObj := &Run{
 		ID:           id,
 		AttemptID:    attemptID,
 		Profile:      p,
@@ -427,7 +431,9 @@ func NewRun(id RunID, p Profile, root context.Context, opts RunOptions) (*Run, e
 		scratchDir:   scratchDir,
 		agentScratch: agentScratch,
 		unitScratch:  map[string]string{},
-	}, nil
+	}
+	runObj.Telemetry = newTracer(runObj)
+	return runObj, nil
 }
 
 // Step returns the Step definition for s from this Run's step table.

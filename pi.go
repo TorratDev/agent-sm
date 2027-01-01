@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,6 +79,7 @@ func piAgent(r *Run, state State, prompt string, out any, transcript *agentTrans
 
 func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) (res Out, unreachable bool) {
 	state := tree.State
+	sessionStart := time.Now()
 	c := r.Ctx
 	step := r.Step(state)
 	if r.Root.Err() != nil {
@@ -111,6 +113,10 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	// pi reads its system prompt and the user message from files: argv has a size limit on Windows.
 	systemPath, messagePath := filepath.Join(dir, "system.md"), filepath.Join(dir, "prompt.md")
 	message := tree.User + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + tree.Schema
+	pHash := promptHash(tree.System, message)
+	if r.Telemetry != nil {
+		r.Telemetry.enrichActivePromptHash(pHash)
+	}
 	if err := os.WriteFile(systemPath, []byte(tree.System), 0o600); err != nil {
 		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
@@ -129,7 +135,7 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	}
 	sbCfg := r.effectiveSandbox()
 	if !sbCfg.Off {
-		if err := piAuth(ctx, model, r.Profile.TimeoutMinutes); err != nil {
+		if err := runPiAuth(r, ctx, model, r.Profile.TimeoutMinutes, pHash); err != nil {
 			r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 			return Invalid, false
 		}
@@ -143,7 +149,13 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
 	}
+	sbSpan := r.startSubphase("sandbox", spanMeta{Model: model, PromptHash: pHash})
 	cmd, err := sandboxed(ctx, sbCfg, r.Profile, c.Repo, files, step.Edit, scratchMount, args)
+	sbExtra := map[string]any{"ok": err == nil}
+	if err != nil {
+		sbExtra["err"] = err.Error()
+	}
+	sbSpan.end(sbExtra)
 	if err != nil {
 		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
@@ -153,16 +165,38 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	if transcript != nil {
 		cmd.Stderr = io.MultiWriter(transcript.stderr, diagnostics)
 	}
+	piSpan := r.startSubphase("pi", spanMeta{Model: model, PromptHash: pHash})
+	piEnded := false
+	endPi := func(ok bool, err error, sessionID string) {
+		if piEnded {
+			return
+		}
+		piEnded = true
+		extra := map[string]any{"ok": ok}
+		if err != nil {
+			extra["err"] = err.Error()
+		}
+		if sessionID != "" {
+			extra["session_id"] = sessionID
+		}
+		piSpan.end(extra)
+	}
+	defer func() {
+		if !piEnded {
+			endPi(false, nil, "")
+		}
+	}()
 	stdout, perr := cmd.StdoutPipe()
 	if perr == nil {
 		perr = cmd.Start()
 	}
 	if perr != nil {
+		endPi(false, perr, "")
 		r.Event(map[string]any{"event": "agent-error", "err": perr.Error()})
 		return Invalid, false
 	}
 
-	st := &Stats{Provider: "pi", RunID: r.ID.String(), Attempt: r.ID.Attempt, Repo: c.Repo, Issue: c.Issue, State: step.Name, Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
+	st := &Stats{Provider: "pi", RunID: r.ID.String(), Attempt: r.ID.Attempt, Worker: workerLabel(), PromptHash: pHash, Visit: r.Visits[state], Repo: c.Repo, Issue: c.Issue, State: step.Name, Model: model, ToolCalls: map[string]int{}, BashCmds: map[string]int{}}
 	if state == Investigate && c.UnitIdx >= 0 && c.UnitIdx < len(c.Units) {
 		st.Unit = c.Units[c.UnitIdx].ID
 	}
@@ -176,7 +210,7 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	var result []byte
 	var agentErr error
-	usageReported := false
+	usageUnknown := false
 	for sc.Scan() {
 		var ev struct {
 			Type     string `json:"type"`
@@ -195,11 +229,7 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"content"`
-				Usage struct {
-					Cost struct {
-						Total float64 `json:"total"`
-					} `json:"cost"`
-				} `json:"usage"`
+				Usage json.RawMessage `json:"usage"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
@@ -221,9 +251,15 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 			if ev.Message.Role != "assistant" {
 				continue
 			}
-			if finiteNonnegative(ev.Message.Usage.Cost.Total) {
-				st.CostUSD += ev.Message.Usage.Cost.Total
-				usageReported = true
+			st.Turns++
+			if inTok, outTok, cacheCreate, cacheRead, turnCost, ok := parsePiTurnUsage(ev.Message.Usage); ok {
+				st.InputTokens += inTok
+				st.OutputTokens += outTok
+				st.CacheCreation += cacheCreate
+				st.CacheRead += cacheRead
+				st.CostUSD += turnCost
+			} else {
+				usageUnknown = true
 			}
 			if ev.Message.StopReason == "error" {
 				agentErr = fmt.Errorf("pi reported an error: %s", ev.Message.ErrorMessage)
@@ -247,11 +283,13 @@ func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) 
 		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		runErr = err
 	}
-	st.DurationMs = int(time.Since(start).Milliseconds())
+	endPi(runErr == nil && agentErr == nil, firstNonNilErr(agentErr, runErr), st.SessionID)
+	st.DurationMs = int(time.Since(sessionStart).Milliseconds())
 	st.Killed = ctx.Err() != nil && len(result) == 0
 	prog.flush(true)
-	st.UsageUnknown = !usageReported
-	r.Budget.Commit(resv, st.CostUSD, usageReported)
+	allKnown := !usageUnknown && st.Turns > 0
+	st.UsageUnknown = !allKnown
+	r.Budget.Commit(resv, st.CostUSD, allKnown)
 	committed = true
 	snap := r.Budget.Snapshot()
 	c.Cost, c.CostUnknown = snap.Spent, snap.Unknown
@@ -396,6 +434,63 @@ func piAuth(ctx context.Context, model string, minutes float64) error {
 	expiry := fmt.Sprintf("%dm", int(minutes)+5)
 	if err := exec.CommandContext(ctx, "pi", "auth", "print-bearer-token", "--model", model, "--min-expiry", expiry).Run(); err != nil {
 		return fmt.Errorf("pi could not refresh the %s login for %s: %v; run `pi auth login %s`", r.Provider, model, err, r.Provider)
+	}
+	return nil
+}
+
+func runPiAuth(r *Run, ctx context.Context, model string, minutes float64, pHash string) error {
+	sp := r.startSubphase("piAuth", spanMeta{Model: model, PromptHash: pHash})
+	err := piAuth(ctx, model, minutes)
+	extra := map[string]any{"ok": err == nil}
+	if err != nil {
+		extra["err"] = err.Error()
+	}
+	sp.end(extra)
+	return err
+}
+
+func parsePiTurnUsage(raw json.RawMessage) (in, out, cacheCreate, cacheRead int, cost float64, ok bool) {
+	if len(raw) == 0 {
+		return 0, 0, 0, 0, 0, false
+	}
+	var u struct {
+		InputTokens         *float64 `json:"input_tokens"`
+		OutputTokens        *float64 `json:"output_tokens"`
+		CacheCreationTokens *float64 `json:"cache_creation_tokens"`
+		CacheReadTokens     *float64 `json:"cache_read_tokens"`
+		Cost                struct {
+			Total *float64 `json:"total"`
+		} `json:"cost"`
+	}
+	if json.Unmarshal(raw, &u) != nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	in, okIn := validIntToken(u.InputTokens)
+	out, okOut := validIntToken(u.OutputTokens)
+	cacheCreate, okCC := validIntToken(u.CacheCreationTokens)
+	cacheRead, okCR := validIntToken(u.CacheReadTokens)
+	if !okIn || !okOut || !okCC || !okCR || u.Cost.Total == nil || !finiteNonnegative(*u.Cost.Total) {
+		return 0, 0, 0, 0, 0, false
+	}
+	return in, out, cacheCreate, cacheRead, *u.Cost.Total, true
+}
+
+func validIntToken(p *float64) (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	v := *p
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || math.Trunc(v) != v || v > float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

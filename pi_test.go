@@ -17,7 +17,13 @@ func piOutput(t *testing.T, result string, cost *float64) string {
 	t.Helper()
 	msg := map[string]any{"role": "assistant", "stopReason": "stop",
 		"content": []map[string]any{{"type": "text", "text": result}},
-		"usage":   map[string]any{"cost": map[string]any{"total": *cost}}}
+		"usage": map[string]any{
+			"input_tokens":          10,
+			"output_tokens":         5,
+			"cache_creation_tokens": 2,
+			"cache_read_tokens":     3,
+			"cost":                  map[string]any{"total": *cost},
+		}}
 	var b strings.Builder
 	for _, ev := range []map[string]any{
 		{"type": "session", "id": "test-session"},
