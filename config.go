@@ -99,6 +99,7 @@ type Profile struct {
 	Legacy         bool                `json:"legacy_rust_ghidra,omitempty"`
 	Base           string              `json:"base"`
 	Jira           JiraConfig          `json:"jira,omitempty"`
+	Linear         LinearConfig        `json:"linear,omitempty"`
 	Management     ManagementConfig    `json:"management,omitempty"`
 	Review         ReviewPanel         `json:"review,omitempty"`
 	Transcripts    bool                `json:"transcripts"`
@@ -423,6 +424,9 @@ func (p Profile) validateFor(managementOnly bool) error {
 		return err
 	}
 	if err := p.Jira.validate(); err != nil {
+		return err
+	}
+	if err := p.Linear.validate(); err != nil {
 		return err
 	}
 	return p.Management.validate(p.Jira)

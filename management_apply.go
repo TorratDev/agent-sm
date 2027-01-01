@@ -309,10 +309,14 @@ func (m *manager) apply(ctx context.Context, digest string) error {
 		}
 		for _, i := range p.Plan.Items {
 			n := ghs[i.ID].Number
-			managed := m.state.Items[strconv.Itoa(n)]
+			ref := GitHubIssueRef(n)
+			key := ref.JournalKey()
+			managed := m.state.Items[key]
 			if managed == nil {
-				managed = &ManagedItem{Number: n}
-				m.state.Items[strconv.Itoa(n)] = managed
+				managed = &ManagedItem{Number: n, IssueRef: &ref}
+				m.state.Items[key] = managed
+			} else if managed.IssueRef == nil {
+				managed.IssueRef = &ref
 			}
 			managed.JiraKey, managed.Base, managed.Status, managed.Error = jiras[i.ID].Key, m.itemBase(i), "aligned", ""
 			managed.Delivered = false

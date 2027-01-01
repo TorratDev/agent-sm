@@ -678,6 +678,7 @@ type runSummary struct {
 	RunID         string     `json:"run_id,omitempty"`
 	Repo          string     `json:"repo,omitempty"`
 	Issue         string     `json:"issue"`
+	IssueRef      *IssueRef  `json:"issue_ref,omitempty"`
 	Attempt       int        `json:"attempt"`
 	Title         string     `json:"title"`
 	Steps         []runStep  `json:"steps"`
@@ -735,7 +736,16 @@ func readRun(dir string, now time.Time) (rs runSummary, ok bool) {
 	if recErr == nil && rec != nil {
 		rs.RunID = rec.RunID
 		rs.Repo = rec.Repo
-		rs.Issue = strconv.Itoa(rec.Issue)
+		if ref := rec.EffectiveIssueRef(); !ref.IsZero() {
+			rs.IssueRef = &ref
+			if ref.Provider != "github" {
+				rs.Issue = ref.DisplayLabel()
+			} else {
+				rs.Issue = strconv.Itoa(rec.Issue)
+			}
+		} else {
+			rs.Issue = strconv.Itoa(rec.Issue)
+		}
 		rs.Attempt = rec.Attempt
 		rs.CandidateTree = rec.CandidateTree
 		rs.ReviewedTree = rec.ReviewedTree
@@ -1204,6 +1214,12 @@ func serve(rootCtx context.Context, baseProfile Profile, sb SandboxConfig, issue
 		go management.watch(ctx)
 	}
 	managementRoutes(mux, management, authed, auth.valid)
+	var linearAdapter TrackerAdapter
+	if baseProfile.Linear.Mode == "intake" || baseProfile.Linear.APIBase != "" {
+		linearAdapter = newLinearTrackerAdapter(baseProfile.Linear, os.Getenv("LINEAR_API_KEY"), nil)
+	}
+	intakeStore := newIntakeStore("", baseProfile, linearAdapter, nil)
+	captureRoutes(mux, intakeStore, authed, auth.valid)
 	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
 			return

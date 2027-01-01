@@ -74,7 +74,16 @@ func (c *runsCache) list(root string, now time.Time) []runSummary {
 		if rs.Repo == "" {
 			rs.Repo = id.Repo
 		}
-		rs.Issue = strconv.Itoa(id.Issue)
+		if ref := id.EffectiveIssueRef(); !ref.IsZero() {
+			rs.IssueRef = &ref
+			if ref.Provider != "github" {
+				rs.Issue = ref.DisplayLabel()
+			} else {
+				rs.Issue = strconv.Itoa(id.Issue)
+			}
+		} else {
+			rs.Issue = strconv.Itoa(id.Issue)
+		}
 		rs.Attempt = id.Attempt
 		c.entries[id] = cachedRunEntry{dir: dir, mtime: mt, summary: rs}
 		runs = append(runs, rs)
