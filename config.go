@@ -26,6 +26,7 @@ type Profile struct {
 	TimeoutMinutes float64             `json:"timeout_minutes"`
 	Commands       map[string][]string `json:"commands,omitempty"`
 	NotesDir       string              `json:"notes_dir,omitempty"`
+	PromptsDir     string              `json:"prompts_dir,omitempty"` // operator-owned overlay directory, outside the target checkout
 	AddDirs        []string            `json:"add_dirs,omitempty"`
 	Links          []string            `json:"links,omitempty"` // gitignored repo files symlinked into each worktree, e.g. a ROM dump
 	Legacy         bool                `json:"legacy_rust_ghidra,omitempty"`
@@ -152,6 +153,9 @@ func loadProfile(path string) (Profile, error) {
 		if p.NotesDir != "" {
 			p.NotesDir = profilePath(filepath.Dir(abs), p.NotesDir)
 		}
+		if p.PromptsDir != "" {
+			p.PromptsDir = profilePath(filepath.Dir(abs), p.PromptsDir)
+		}
 	} else if v := os.Getenv("SM_PROVIDER"); v != "" {
 		p = defaultProfile(v)
 	}
@@ -269,6 +273,15 @@ func (p Profile) validateFor(managementOnly bool) error {
 		}
 		if !st.IsDir() {
 			return fmt.Errorf("notes_dir must be a directory")
+		}
+	}
+	if p.PromptsDir != "" {
+		st, err := os.Stat(p.PromptsDir)
+		if err != nil {
+			return fmt.Errorf("prompts_dir: %w", err)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("prompts_dir must be a directory")
 		}
 	}
 	for _, path := range p.AddDirs {

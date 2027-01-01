@@ -22,13 +22,27 @@ var commandPrefix = regexp.MustCompile(`^[a-zA-Z0-9_./~-]+(?: [a-zA-Z0-9_./~-]+)
 var providerRetryWaits = []time.Duration{30 * time.Second, 2 * time.Minute}
 
 func agent(r *Run, state State, prompt string, out any) Out {
-	prompt = withRejection(prompt, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
+	return agentPrompt(r, state, PromptInput{State: state, Preamble: prompt}, out)
+}
+
+func agentPrompt(r *Run, state State, in PromptInput, out any) Out {
+	in.State = state
+	tree, err := compileRunPrompt(r, in)
+	if err != nil {
+		r.Event(map[string]any{"event": "agent-error", "state": r.Step(state).Name, "err": err.Error()})
+		return Invalid
+	}
+	return agentTree(r, tree, out)
+}
+
+func agentTree(r *Run, tree PromptTree, out any) Out {
+	tree.User = withRejection(tree.User, r.Ctx.rejected) // the retry after an invalid answer is told what was wrong
 	for try := 0; ; try++ {
-		res, unreachable := agentSession(r, state, prompt, out)
+		res, unreachable := agentSessionTree(r, tree, out)
 		if !unreachable || try == len(providerRetryWaits) {
 			return res
 		}
-		r.Event(map[string]any{"event": "agent-retry", "state": r.Step(state).Name, "wait": providerRetryWaits[try].String()})
+		r.Event(map[string]any{"event": "agent-retry", "state": r.Step(tree.State).Name, "wait": providerRetryWaits[try].String()})
 		select {
 		case <-time.After(providerRetryWaits[try]):
 		case <-r.Root.Done():
@@ -45,13 +59,13 @@ func withRejection(prompt, rejected string) string {
 	return prompt + "\n\nYour previous answer was rejected: " + rejected + ". Return the corrected JSON object."
 }
 
-func agentSession(r *Run, state State, prompt string, out any) (result Out, unreachable bool) {
+func agentSessionTree(r *Run, tree PromptTree, out any) (result Out, unreachable bool) {
 	var transcript *agentTranscript
 	if r.Profile.Transcripts {
 		var err error
 		// Transcripts are diagnostics, on by default: a capture failure is logged and never
 		// changes the step's outcome, so a paid-for result is not thrown away.
-		transcript, err = newTranscript(r, state)
+		transcript, err = newTranscript(r, tree.State)
 		if err != nil {
 			r.Event(map[string]any{"event": "transcript-error", "err": err.Error()})
 			transcript = nil
@@ -63,7 +77,7 @@ func agentSession(r *Run, state State, prompt string, out any) (result Out, unre
 			}()
 		}
 	}
-	return piAgent(r, state, prompt, out, transcript)
+	return piAgentTree(r, tree, out, transcript)
 }
 
 func process(ctx context.Context, dir, name string, args ...string) *exec.Cmd {

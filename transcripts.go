@@ -25,8 +25,8 @@ func (w *transcriptOutput) Write(p []byte) (int, error) {
 }
 
 type agentTranscript struct {
-	dir, provider, sessionID, repo, schema string
-	stdout, stderr                         *transcriptOutput
+	dir, provider, sessionID, repo, schema, manifestHash string
+	stdout, stderr                                       *transcriptOutput
 }
 
 func newTranscript(r *Run, state State) (*agentTranscript, error) {
@@ -47,7 +47,7 @@ func newTranscript(r *Run, state State) (*agentTranscript, error) {
 	if err != nil {
 		return nil, errors.Join(err, stdout.Close())
 	}
-	t := &agentTranscript{dir: dir, provider: r.Profile.Provider, repo: c.Repo, schema: r.Step(state).Schema,
+	t := &agentTranscript{dir: dir, provider: r.Profile.Provider, repo: c.Repo, schema: r.Step(state).Schema, manifestHash: r.manifestHash(),
 		stdout: &transcriptOutput{File: stdout}, stderr: &transcriptOutput{File: stderr}}
 	r.Event(map[string]any{"event": "transcript", "path": dir, "state": r.Step(state).Name, "issue": c.Issue})
 	return t, nil
@@ -69,7 +69,7 @@ func (t *agentTranscript) request(args []string, state State, cancel context.Can
 	}
 	return transcriptJSON(filepath.Join(t.dir, "request.json"), map[string]any{
 		"provider": t.provider, "args": args, "cwd": t.repo,
-		"state": state.String(), "schema": schema, "started": time.Now().UTC(),
+		"state": state.String(), "schema": schema, "manifest_hash": t.manifestHash, "started": time.Now().UTC(),
 	})
 }
 

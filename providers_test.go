@@ -347,7 +347,11 @@ func TestGenericPrompts(t *testing.T) {
 	p := defaultProfile("pi")
 	r := testRun(t, p, &Ctx{Repo: t.TempDir(), Scratch: t.TempDir(), Issue: 1}, "")
 	for _, state := range []State{Plan, Investigate, Execute, Review} {
-		prompt := rolePrompt(p, r.Step(state)) + dispatch(r, state, "")
+		tree, err := compileRunPrompt(r, dispatchInput(r, state, "", nil))
+		if err != nil {
+			t.Fatalf("%v compileRunPrompt: %v", state, err)
+		}
+		prompt := tree.System + tree.User
 		for _, legacy := range []string{"rust-mm", "Ghidra", "rescue-re", "cargo fmt", "py-desmume"} {
 			if strings.Contains(prompt, legacy) {
 				t.Errorf("%v contains %s", state, legacy)

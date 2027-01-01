@@ -136,11 +136,22 @@ func runScratchUnder(root string, id RunID) string {
 
 // EventWriter appends structured JSONL events for a single Run under a mutex.
 type EventWriter struct {
-	mu     sync.Mutex
-	path   string
-	file   *os.File
-	runID  RunID
-	stderr io.Writer
+	mu           sync.Mutex
+	path         string
+	file         *os.File
+	runID        RunID
+	stderr       io.Writer
+	manifestHash string
+}
+
+// SetManifestHash sets the frozen manifest_hash stamped onto every emitted event.
+func (w *EventWriter) SetManifestHash(h string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.manifestHash = h
+	w.mu.Unlock()
 }
 
 // NewEventWriter opens or creates path (0600) for run event logging.
@@ -189,13 +200,16 @@ func (w *EventWriter) Emit(kv map[string]any) error {
 		cp["issue"] = w.runID.Issue
 		cp["attempt"] = w.runID.Attempt
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.manifestHash != "" {
+		cp["manifest_hash"] = w.manifestHash
+	}
 	b, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
 	line := append(b, '\n')
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.stderr != nil {
 		_, _ = w.stderr.Write(line)
 	}
@@ -330,6 +344,8 @@ type Run struct {
 	Sandbox      SandboxConfig
 	Record       *RunRecord
 	recordMu     sync.RWMutex
+	Manifest     *PromptManifest
+	Notes        map[string]string
 	scratchDir   string
 	agentScratch string
 	unitScratch  map[string]string
@@ -420,6 +436,13 @@ func (r *Run) Step(s State) Step {
 		return r.Steps[s]
 	}
 	return steps[s]
+}
+
+func (r *Run) manifestHash() string {
+	if r != nil && r.Manifest != nil {
+		return r.Manifest.ManifestHash
+	}
+	return ""
 }
 
 // Event emits a structured event to this Run's EventWriter, reporting write failures to stderr.

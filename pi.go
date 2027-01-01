@@ -68,6 +68,16 @@ const (
 // or OverBudget. unreachable reports an Invalid session that died because the provider could not
 // be reached, so a retry may succeed.
 func piAgent(r *Run, state State, prompt string, out any, transcript *agentTranscript) (res Out, unreachable bool) {
+	tree, err := compileRunPrompt(r, PromptInput{State: state, Preamble: prompt})
+	if err != nil {
+		r.Event(map[string]any{"event": "agent-error", "state": r.Step(state).Name, "err": err.Error()})
+		return Invalid, false
+	}
+	return piAgentTree(r, tree, out, transcript)
+}
+
+func piAgentTree(r *Run, tree PromptTree, out any, transcript *agentTranscript) (res Out, unreachable bool) {
+	state := tree.State
 	c := r.Ctx
 	step := r.Step(state)
 	if r.Root.Err() != nil {
@@ -100,8 +110,8 @@ func piAgent(r *Run, state State, prompt string, out any, transcript *agentTrans
 	}
 	// pi reads its system prompt and the user message from files: argv has a size limit on Windows.
 	systemPath, messagePath := filepath.Join(dir, "system.md"), filepath.Join(dir, "prompt.md")
-	message := prompt + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + step.Schema
-	if err := os.WriteFile(systemPath, []byte(rolePrompt(r.Profile, step)), 0o600); err != nil {
+	message := tree.User + "\n\nReturn exactly one JSON object, without markdown or other text. Required schema:\n" + tree.Schema
+	if err := os.WriteFile(systemPath, []byte(tree.System), 0o600); err != nil {
 		r.Event(map[string]any{"event": "agent-error", "err": err.Error()})
 		return Invalid, false
 	}

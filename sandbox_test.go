@@ -385,8 +385,8 @@ func TestBwrapAndPodmanScratchMounts(t *testing.T) {
 		if !strings.Contains(joined, files+":/sm:ro") {
 			t.Errorf("%v podman missing /sm:ro in %s", tc.state, joined)
 		}
-		if msg := dispatch(r, tc.state, ""); !strings.Contains(msg, "Scratch directory: /scratch.") {
-			t.Errorf("%v dispatch missing /scratch: %s", tc.state, msg)
+		if tree, err := compileRunPrompt(r, dispatchInput(r, tc.state, "", nil)); err != nil || !strings.Contains(tree.User, "Scratch directory: /scratch.") {
+			t.Errorf("%v dispatch missing /scratch (err=%v): %s", tc.state, err, tree.User)
 		}
 	}
 

@@ -26,24 +26,6 @@ import (
 //go:embed prompts/*.md prompts/generic/*.md
 var promptFS embed.FS
 
-// rolePrompt is the RTK rule followed by the step's role prompt (prompts/*.md).
-func rolePrompt(p Profile, st Step) string {
-	rtk, _ := promptFS.ReadFile("prompts/rtk.md")
-	dir := "prompts/generic/"
-	if p.Legacy {
-		dir = "prompts/"
-	}
-	role, _ := promptFS.ReadFile(dir + st.Role + ".md")
-	text := string(rtk) + "\n\n" + string(role)
-	if p.Legacy { // SM_PROBE_PYTHON belongs to legacy profiles only
-		text = strings.ReplaceAll(text, defaultProbePython, probePython(p))
-	}
-	if p.Management.Mode == "service" {
-		text += "\n\nThe service supplies tracker context and owns all GitHub/Jira operations. Do not run tracker commands or skills. Only when decomposition is needed, you may include an issue_plan matching the supplied result schema (its items must have 1 to 100 entries; omit issue_plan rather than sending an empty list); it is an unapproved proposal, never an instruction to apply changes. In issue_plan, parent and depends_on are local item ids from the same plan, never issue numbers. To attach tasks to the dispatched issue, add a story item with its number set to that issue's number and make the tasks children of that story's local id."
-	}
-	return text
-}
-
 // Unit is one investigation session's share of the work.
 type Unit struct {
 	ID     string   `json:"id"`
@@ -587,26 +569,37 @@ func exportState() string {
 	return dir + " is ready, STAMP: " + oneLine(string(b), 200)
 }
 
-// dispatch is the user message of an agent step, in the form of the old orchestrator's
-// dispatch text (now built by rust-mm's scripts/orch/spawn.sh) so the role prompts read it as before.
-func dispatch(r *Run, state State, extra string) string {
+// dispatchInput builds the PromptInput for a pipeline agent step, keeping trusted
+// dispatch text separate from delimited, capped untrusted slots.
+func dispatchInput(r *Run, state State, extra string, untrusted map[string]string) PromptInput {
 	c := r.Ctx
-	role := r.Step(state).Role
-	notes := ""
-	if d := r.Profile.NotesDir; d != "" {
-		for _, f := range []string{"all.md", role + ".md"} {
-			if b, err := os.ReadFile(filepath.Join(d, f)); err == nil {
-				notes += "\n\nOperator notes:\n" + string(b)
-			}
-		}
-	}
+	step := r.Step(state)
 	project := ""
 	if r.Profile.Legacy {
 		project = fmt.Sprintf(" Ghidra copy: %s. Export: %s.", c.Ghidra, c.Export)
 	}
 	scratch := r.visibleScratchPath(state)
-	return fmt.Sprintf("Dispatch: you are the %s.%s Issue #%d. Scratch directory: %s.%s%s\n\n%s\n\nStart now.",
-		role, project, c.Issue, scratch, extra, notes, issueText(c)+c.Comments)
+	preamble := fmt.Sprintf("Dispatch: you are the %s.%s Issue #%d. Scratch directory: %s.%s\n\nStart now.",
+		step.Role, project, c.Issue, scratch, extra)
+	slots := map[string]string{
+		"issue":    issueText(c),
+		"comments": c.Comments,
+	}
+	if agents := readAgentsMD(c.Repo); agents != "" {
+		slots["agents"] = agents
+	}
+	for k, v := range untrusted {
+		if v != "" {
+			slots[k] = v
+		}
+	}
+	return PromptInput{
+		State:     state,
+		Step:      step,
+		Profile:   r.Profile,
+		Preamble:  preamble,
+		Untrusted: slots,
+	}
 }
 
 type planResult struct {
@@ -654,11 +647,13 @@ func plan(r *Run) Out {
 	c := r.Ctx
 	var res planResult
 	extra := ""
+	untrusted := map[string]string{}
 	if r.Rounds > 0 {
 		extra = " Re-plan: the executor stopped as blocked, and its work is in the working tree. Fix the task so it can finish " +
-			"(for example add the files it needs); return blocked if it cannot. Its report:\n" + c.Summary
+			"(for example add the files it needs); return blocked if it cannot. See the summary slot for its report."
+		untrusted["summary"] = c.Summary
 	}
-	if o := agent(r, Plan, dispatch(r, Plan, extra), &res); o != Ok {
+	if o := agentPrompt(r, Plan, dispatchInput(r, Plan, extra, untrusted), &res); o != Ok {
 		return o
 	}
 	if res.IssuePlan != nil && len(res.IssuePlan.Items) == 0 { // an empty proposal means none: the planner's optional output must not fail the run
@@ -713,10 +708,11 @@ func investigate(r *Run) Out {
 	}
 	extra := fmt.Sprintf(" Unit %d of %d: %s (%s). Your points: %s. Objective: %s. This unit must fit about 30 minutes: stop when its points are answered; "+
 		"if you cannot finish in that time, return what you have and say what is open.", c.UnitIdx+1, max(1, len(c.Units)), u.ID, u.Title, strings.Join(u.Points, "; "), c.Objective)
+	untrusted := map[string]string{}
 	if c.Handoff != "" {
-		extra += "\n\nHandoff notes from earlier units:" + c.Handoff
+		untrusted["handoff"] = c.Handoff
 	}
-	if o := agent(r, Investigate, dispatch(r, Investigate, extra), &res); o != Ok {
+	if o := agentPrompt(r, Investigate, dispatchInput(r, Investigate, extra, untrusted), &res); o != Ok {
 		return o // the unit index does not move, so an invalid-output retry redoes the same unit
 	}
 	if res.Status == "blocked" {
@@ -759,13 +755,14 @@ func execute(r *Run) Out {
 		Summary string
 	}
 	extra := taskText(c)
-	if c.Evidence != "" {
-		extra += " Findings:\n" + c.Evidence
+	untrusted := map[string]string{
+		"evidence": c.Evidence,
+		"feedback": c.Feedback,
 	}
 	if c.Feedback != "" {
-		extra += "\n\nRevise: the work is already in the working tree. Make every change this lists:\n" + c.Feedback
+		extra += "\n\nRevise: the work is already in the working tree. Make every change listed in the feedback slot."
 	}
-	if o := agent(r, Execute, dispatch(r, Execute, extra), &res); o != Ok {
+	if o := agentPrompt(r, Execute, dispatchInput(r, Execute, extra, untrusted), &res); o != Ok {
 		return o
 	}
 	c.Summary, c.Partial = res.Summary, res.Status == "partial"
@@ -1082,13 +1079,18 @@ func review(r *Run) Out {
 		Reasons   []string
 		Remaining []string // on PASS: work the issue asked for that this PR leaves open
 	}
-	extra := taskText(c) + " Executor's summary: " + c.Summary + "\nFindings:\n" + c.Evidence +
-		"\nChecks: all passed. Their output (judge any WARN lines):\n" + c.CheckOut
+	extra := taskText(c) + "\nChecks: all passed. Judge any WARN lines in the check slot."
 	if c.LastRevise != "" {
-		extra += "\nRe-review: the last review asked for the changes below. Confirm each one was made:\n" + c.LastRevise
+		extra += "\nRe-review: confirm each requested change in the feedback slot was made."
 	}
-	extra += "\nDiff (staged):\n" + c.Diff
-	if o := agent(r, Review, dispatch(r, Review, extra), &res); o != Ok {
+	untrusted := map[string]string{
+		"summary":  c.Summary,
+		"evidence": c.Evidence,
+		"check":    c.CheckOut,
+		"feedback": c.LastRevise,
+		"diff":     c.Diff,
+	}
+	if o := agentPrompt(r, Review, dispatchInput(r, Review, extra, untrusted), &res); o != Ok {
 		_ = r.UpdateRecord(func(rec *RunRecord) { rec.ReviewedTree = "" })
 		return o
 	}
@@ -1497,6 +1499,10 @@ func runMain(sb SandboxConfig) {
 		}
 	}()
 	_ = saveRunProfile(scratch, prof)
+	if _, err := ensurePromptManifest(r); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	start := Prepare
 	if from != "" {
 		if start, err = resume(r, from); err == nil {
